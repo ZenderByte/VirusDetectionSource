@@ -1,0 +1,6 @@
+{
+  "name": "ZENDERBYTE Virus Detection",
+  "description": "Local process and service auditor that scans your full tasklist with a configured Ollama model to flag suspicious apps, inspect their paths, search online, and force-kill them immediately.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
