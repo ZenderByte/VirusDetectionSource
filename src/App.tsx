@@ -12,6 +12,8 @@ import { TopBar } from './components/TopBar';
 import type { ActiveTab } from './components/TopBar';
 import type { ToolActionState } from './components/WindowsToolsSection';
 import {
+  ApiError,
+  fetchInstalledOllamaModels,
   fetchSystemSnapshot,
   requestForceKill,
   requestLaunchTool,
@@ -21,9 +23,10 @@ import {
 import { loadSettings, saveSettings } from './lib/storage';
 import {
   buildOllamaMessages,
-  chunkArray,
+  chunkCandidatesByBudget,
   createManualFinding,
   mergeFindings,
+  modelMatchesInstalled,
   normalizeBaseUrl,
   parseOllamaScanResponse,
   prepareScanCandidates,
@@ -31,12 +34,19 @@ import {
 } from './shared/ollamaUtils';
 import type {
   AppSettings,
+  OllamaModelInfo,
   ProcessEntry,
   ScanFinding,
   ServiceEntry,
   SystemSnapshot,
 } from './shared/types';
 import type { WindowsToolId } from './shared/windowsTools';
+
+const SNAPSHOT_REUSE_MS = 4_000;
+
+function getFindingActionKey(finding: ScanFinding): string {
+  return finding.pid !== null ? `pid:${finding.pid}` : finding.id;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('virus');
@@ -51,6 +61,7 @@ export default function App() {
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanWarnings, setScanWarnings] = useState<string[]>([]);
+  const [suggestedModels, setSuggestedModels] = useState<OllamaModelInfo[]>([]);
   const [hasCompletedScan, setHasCompletedScan] = useState(false);
   const [lastScanAt, setLastScanAt] = useState<string | null>(null);
   const [lastScanCheckedCount, setLastScanCheckedCount] = useState(0);
@@ -65,7 +76,25 @@ export default function App() {
   );
 
   const scanAbortRef = useRef<AbortController | null>(null);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+  const suggestAbortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const findingsRef = useRef(findings);
+  const snapshotRef = useRef(snapshot);
+  const activeTabRef = useRef(activeTab);
+
+  useEffect(() => {
+    findingsRef.current = findings;
+  }, [findings]);
+
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+  }, [snapshot]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   const showToast = useCallback(
     (text: string, tone: 'info' | 'success' | 'error' = 'info') => {
@@ -74,6 +103,7 @@ export default function App() {
         window.clearTimeout(toastTimerRef.current);
       }
       toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
         setToast(null);
       }, 3600);
     },
@@ -81,18 +111,48 @@ export default function App() {
   );
 
   const refreshSnapshot = useCallback(async (): Promise<SystemSnapshot | null> => {
+    snapshotAbortRef.current?.abort();
+    const controller = new AbortController();
+    snapshotAbortRef.current = controller;
+
     setSnapshotLoading(true);
     setSnapshotError(null);
     try {
-      const data = await fetchSystemSnapshot();
+      const data = await fetchSystemSnapshot(controller.signal);
+      if (controller.signal.aborted) return null;
+
       setSnapshot(data);
+      const validKeys = new Set<string>();
+      for (const p of data.processes) validKeys.add(`pid:${p.pid}`);
+      for (const s of data.services) validKeys.add(s.pid !== null ? `pid:${s.pid}` : s.id);
+      for (const f of findingsRef.current) validKeys.add(getFindingActionKey(f));
+
+      setActionStates((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.length === 0) return prev;
+        let pruned = false;
+        const next: Record<string, RowActionState> = {};
+        for (const key of keys) {
+          const entry = prev[key];
+          if (validKeys.has(key) || entry.killing || entry.opening) {
+            next[key] = entry;
+          } else {
+            pruned = true;
+          }
+        }
+        return pruned ? next : prev;
+      });
       return data;
     } catch (err) {
+      if (controller.signal.aborted) return null;
       const msg = err instanceof Error ? err.message : 'Could not inspect the host tasklist.';
       setSnapshotError(msg);
       return null;
     } finally {
-      setSnapshotLoading(false);
+      if (snapshotAbortRef.current === controller) {
+        snapshotAbortRef.current = null;
+        setSnapshotLoading(false);
+      }
     }
   }, []);
 
@@ -100,6 +160,8 @@ export default function App() {
     void refreshSnapshot();
     return () => {
       scanAbortRef.current?.abort();
+      snapshotAbortRef.current?.abort();
+      suggestAbortRef.current?.abort();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -108,6 +170,8 @@ export default function App() {
 
   const handleSaveSettings = useCallback(
     (next: AppSettings) => {
+      suggestAbortRef.current?.abort();
+      setSuggestedModels([]);
       setSettings(next);
       saveSettings(next);
       showToast(`Saved settings · model ${next.model}`, 'success');
@@ -129,23 +193,34 @@ export default function App() {
     [showToast]
   );
 
+  const snapshotPlatform = snapshot?.platform;
+  const serverPid = snapshot?.serverPid;
+  const serverParentPid = snapshot?.serverParentPid;
+
   const isProtectedPid = useCallback(
     (pid: number | null): boolean => {
-      if (pid === null || pid <= 1) return true;
-      if (!snapshot) return false;
-      if (snapshot.platform === 'win32' && pid === 4) return true;
-      if (pid === snapshot.serverPid || (snapshot.serverParentPid > 1 && pid === snapshot.serverParentPid)) {
+      if (pid === null) return false;
+      if (pid <= 1) return true;
+      if (snapshotPlatform === 'win32' && pid === 4) return true;
+      if (serverPid !== undefined && pid === serverPid) return true;
+      if (serverParentPid !== undefined && serverParentPid > 1 && pid === serverParentPid) {
         return true;
       }
       return false;
     },
-    [snapshot]
+    [snapshotPlatform, serverPid, serverParentPid]
   );
 
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
+
+  const openVirusTab = useCallback(() => handleSelectTab('virus'), [handleSelectTab]);
+  const openSettingsTab = useCallback(() => handleSelectTab('settings'), [handleSelectTab]);
+  const openTasklistTab = useCallback(() => handleSelectTab('tasklist'), [handleSelectTab]);
+  const dismissElevationNotice = useCallback(() => setElevationNoticeDismissed(true), []);
+  const closeConfirmDialog = useCallback(() => setConfirmRequest(null), []);
 
   const updateRowState = useCallback((key: string, patch: Partial<RowActionState>) => {
     setActionStates((prev) => ({
@@ -155,73 +230,87 @@ export default function App() {
   }, []);
 
   const handleOpenPath = useCallback(
-    async (key: string, executablePath: string) => {
+    (key: string, executablePath: string) => {
       updateRowState(key, { opening: true, openStatus: null, message: null });
-      const result = await requestOpenPath(executablePath);
-      if (result.ok && result.opened) {
-        updateRowState(key, {
-          opening: false,
-          openStatus: 'opened',
-          message: result.message,
-          tone: 'success',
+      void requestOpenPath(executablePath)
+        .then((result) => {
+          if (result.ok && result.opened) {
+            updateRowState(key, {
+              opening: false,
+              openStatus: 'opened',
+              message: result.message,
+              tone: 'success',
+            });
+            showToast(result.message, 'success');
+          } else if (result.ok && result.headless) {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+              navigator.clipboard.writeText(result.directory).catch(() => {});
+            }
+            updateRowState(key, {
+              opening: false,
+              openStatus: 'copied',
+              message: `Headless host — folder path: ${result.directory}`,
+              tone: 'info',
+            });
+            showToast(`Folder path copied: ${result.directory}`, 'info');
+          } else {
+            updateRowState(key, {
+              opening: false,
+              openStatus: null,
+              message: result.message,
+              tone: 'error',
+            });
+            showToast(result.message, 'error');
+          }
+        })
+        .catch(() => {
+          const fallback = 'Failed to open path.';
+          updateRowState(key, { opening: false, openStatus: null, message: fallback, tone: 'error' });
+          showToast(fallback, 'error');
         });
-        showToast(result.message, 'success');
-      } else if (result.ok && result.headless) {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          navigator.clipboard.writeText(result.directory).catch(() => {});
-        }
-        updateRowState(key, {
-          opening: false,
-          openStatus: 'copied',
-          message: `Headless host — folder path: ${result.directory}`,
-          tone: 'info',
-        });
-        showToast(`Folder path copied: ${result.directory}`, 'info');
-      } else {
-        updateRowState(key, {
-          opening: false,
-          openStatus: null,
-          message: result.message,
-          tone: 'error',
-        });
-        showToast(result.message, 'error');
-      }
     },
     [showToast, updateRowState]
   );
 
   const handleForceKill = useCallback(
-    async (key: string, pid: number) => {
-      // Executes immediately without a confirmation dialog as requested.
+    (key: string, pid: number) => {
+      // Executes immediately without a confirmation dialog for AI-flagged rows as requested.
       updateRowState(key, { killing: true, message: null });
-      const result = await requestForceKill(pid);
-      if (result.ok) {
-        updateRowState(key, {
-          killing: false,
-          terminated: true,
-          message: result.message,
-          tone: 'success',
+      void requestForceKill(pid)
+        .then((result) => {
+          if (result.ok) {
+            updateRowState(key, {
+              killing: false,
+              terminated: true,
+              message: result.message,
+              tone: 'success',
+            });
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                processes: prev.processes.filter((p) => p.pid !== pid),
+                services: prev.services.map((s) =>
+                  s.pid === pid ? { ...s, pid: null, status: 'Stopped' } : s
+                ),
+              };
+            });
+            showToast(result.message, 'success');
+          } else {
+            updateRowState(key, {
+              killing: false,
+              terminated: false,
+              message: result.message,
+              tone: 'error',
+            });
+            showToast(result.message, 'error');
+          }
+        })
+        .catch(() => {
+          const fallback = `Failed to terminate PID ${pid}.`;
+          updateRowState(key, { killing: false, terminated: false, message: fallback, tone: 'error' });
+          showToast(fallback, 'error');
         });
-        setSnapshot((prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            processes: prev.processes.filter((p) => p.pid !== pid),
-            services: prev.services.map((s) =>
-              s.pid === pid ? { ...s, pid: null, status: 'Stopped' } : s
-            ),
-          };
-        });
-        showToast(result.message, 'success');
-      } else {
-        updateRowState(key, {
-          killing: false,
-          terminated: false,
-          message: result.message,
-          tone: 'error',
-        });
-        showToast(result.message, 'error');
-      }
     },
     [showToast, updateRowState]
   );
@@ -231,7 +320,7 @@ export default function App() {
       const matchesEntry = (f: ScanFinding) =>
         f.sourceId === entry.id ||
         (entry.pid !== null && f.pid === entry.pid && f.kind === entry.kind);
-      if (findings.some(matchesEntry)) {
+      if (findingsRef.current.some(matchesEntry)) {
         setFindings((prev) => prev.filter((f) => !matchesEntry(f)));
         showToast(`Removed "${entry.name}" from flagged list.`, 'info');
         return;
@@ -240,7 +329,7 @@ export default function App() {
       setFindings((prev) => mergeFindings(prev, [manual]));
       showToast(`Flagged "${entry.name}" as a manual pick.`, 'success');
     },
-    [findings, showToast]
+    [showToast]
   );
 
   const handleRemoveFinding = useCallback(
@@ -252,34 +341,48 @@ export default function App() {
   );
 
   const handleLaunchTool = useCallback(
-    async (toolId: WindowsToolId) => {
+    (toolId: WindowsToolId) => {
       setToolStates((prev) => ({
         ...prev,
         [toolId]: { launching: true, message: null },
       }));
-      const result = await requestLaunchTool(toolId);
-      if (result.ok && result.launched) {
-        setToolStates((prev) => ({
-          ...prev,
-          [toolId]: { launching: false, message: result.message, tone: 'success' },
-        }));
-        showToast(result.message, 'success');
-      } else if (result.ok && result.unsupportedOs) {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && result.command) {
-          navigator.clipboard.writeText(result.command).catch(() => {});
-        }
-        setToolStates((prev) => ({
-          ...prev,
-          [toolId]: { launching: false, message: result.message, tone: 'info' },
-        }));
-        showToast(`Windows-only · copied ${result.command}`, 'info');
-      } else {
-        setToolStates((prev) => ({
-          ...prev,
-          [toolId]: { launching: false, message: result.message, tone: 'error' },
-        }));
-        showToast(result.message, 'error');
-      }
+      void requestLaunchTool(toolId)
+        .then((result) => {
+          if (result.ok && result.launched) {
+            setToolStates((prev) => ({
+              ...prev,
+              [toolId]: { launching: false, message: result.message, tone: 'success' },
+            }));
+            showToast(result.message, 'success');
+          } else if (result.ok && result.unsupportedOs) {
+            if (
+              navigator.clipboard &&
+              typeof navigator.clipboard.writeText === 'function' &&
+              result.command
+            ) {
+              navigator.clipboard.writeText(result.command).catch(() => {});
+            }
+            setToolStates((prev) => ({
+              ...prev,
+              [toolId]: { launching: false, message: result.message, tone: 'info' },
+            }));
+            showToast(`Windows-only · copied ${result.command}`, 'info');
+          } else {
+            setToolStates((prev) => ({
+              ...prev,
+              [toolId]: { launching: false, message: result.message, tone: 'error' },
+            }));
+            showToast(result.message, 'error');
+          }
+        })
+        .catch(() => {
+          const fallback = 'Failed to launch Windows tool.';
+          setToolStates((prev) => ({
+            ...prev,
+            [toolId]: { launching: false, message: fallback, tone: 'error' },
+          }));
+          showToast(fallback, 'error');
+        });
     },
     [showToast]
   );
@@ -292,149 +395,238 @@ export default function App() {
     showToast('Scan stopped.', 'info');
   }, [showToast]);
 
-  const handleStartScan = useCallback(async () => {
-    const validation = validateSettings(settings);
-    if (validation.ollamaUrl || validation.model) {
-      setActiveTab('settings');
-      showToast(validation.ollamaUrl ?? validation.model ?? 'Check Ollama settings.', 'error');
-      return;
-    }
-
-    scanAbortRef.current?.abort();
-    const controller = new AbortController();
-    scanAbortRef.current = controller;
-
-    if (activeTab !== 'virus') {
-      handleSelectTab('virus');
-    }
-
-    const preservedManual = findings.filter((f) => f.source === 'manual');
-    setScanError(null);
-    setScanWarnings([]);
-    setFindings(preservedManual);
-    setHasCompletedScan(false);
-    setLastScanSummary(null);
-    setIsScanning(true);
-
-    const liveSnapshot = (await refreshSnapshot()) ?? snapshot;
-    if (controller.signal.aborted) return;
-
-    if (!liveSnapshot) {
-      setIsScanning(false);
-      setScanError('Cannot start an Ollama scan because the tasklist could not be loaded.');
-      return;
-    }
-
-    const candidates = prepareScanCandidates(
-      liveSnapshot.processes,
-      liveSnapshot.services,
-      settings.includeStoppedServices
-    );
-    const totalRawEntries = candidates.reduce((acc, c) => acc + c.sourceIds.length, 0);
-
-    if (candidates.length === 0) {
-      setIsScanning(false);
-      setHasCompletedScan(true);
-      setLastScanCheckedCount(0);
-      setLastScanAt(new Date().toISOString());
-      return;
-    }
-
-    const batches = chunkArray(candidates, settings.batchSize);
-    setScanProgress({
-      completedBatches: 0,
-      totalBatches: batches.length,
-      processedCandidates: 0,
-      totalCandidates: candidates.length,
-      totalRawEntries,
-    });
-
-    const baseUrl = normalizeBaseUrl(settings.ollamaUrl);
-    const model = settings.model.trim();
-    let accumulatedFindings: ScanFinding[] = [...preservedManual];
-    const warnings: string[] = [];
-    const summaries: string[] = [];
-    let processedCandidates = 0;
-
-    try {
-      for (let i = 0; i < batches.length; i++) {
-        if (controller.signal.aborted) return;
-        const batch = batches[i];
-        const messages = buildOllamaMessages(
-          batch,
-          settings.customInstructions,
-          liveSnapshot.platform
-        );
-        const batchResult = await runOllamaBatch(
-          { baseUrl, model, messages },
-          controller.signal
-        );
-        if (controller.signal.aborted) return;
-
-        const parsed = parseOllamaScanResponse(
-          batchResult.rawContent,
-          batch,
-          liveSnapshot.processes,
-          liveSnapshot.services
-        );
-
-        if (!parsed.parsedOk) {
-          warnings.push(
-            `Batch ${i + 1} of ${batches.length}: "${model}" returned non-JSON text that could not be parsed.`
-          );
-          setScanWarnings([...warnings]);
-        } else {
-          if (parsed.summary) summaries.push(parsed.summary);
-          if (parsed.findings.length > 0) {
-            accumulatedFindings = mergeFindings(accumulatedFindings, parsed.findings);
-            setFindings(accumulatedFindings);
-          }
-        }
-
-        processedCandidates += batch.length;
-        setScanProgress({
-          completedBatches: i + 1,
-          totalBatches: batches.length,
-          processedCandidates,
-          totalCandidates: candidates.length,
-          totalRawEntries,
-        });
+  const handleStartScan = useCallback(
+    async (overrideSettings?: AppSettings) => {
+      const activeSettings = overrideSettings ?? settings;
+      const validation = validateSettings(activeSettings);
+      if (validation.ollamaUrl || validation.model) {
+        setActiveTab('settings');
+        showToast(validation.ollamaUrl ?? validation.model ?? 'Check Ollama settings.', 'error');
+        return;
       }
 
-      setHasCompletedScan(true);
-      setLastScanAt(new Date().toISOString());
-      setLastScanCheckedCount(totalRawEntries);
-      setLastScanSummary(summaries.length > 0 ? summaries[summaries.length - 1] : null);
-      if (accumulatedFindings.length > 0) {
-        showToast(
-          `Scan complete · ${accumulatedFindings.length} flagged ${
-            accumulatedFindings.length === 1 ? 'entry' : 'entries'
-          }.`,
-          'info'
-        );
-      } else {
-        showToast('Scan complete · no suspicious entries flagged.', 'success');
-      }
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      const msg = err instanceof Error ? err.message : 'Ollama scan failed.';
-      setScanError(msg);
-      if (activeTab !== 'virus') {
+      scanAbortRef.current?.abort();
+      suggestAbortRef.current?.abort();
+      const controller = new AbortController();
+      scanAbortRef.current = controller;
+
+      if (activeTabRef.current !== 'virus') {
         handleSelectTab('virus');
       }
-    } finally {
-      if (scanAbortRef.current === controller) {
-        scanAbortRef.current = null;
+
+      setScanError(null);
+      setScanWarnings([]);
+      setSuggestedModels([]);
+      setFindings((prev) => prev.filter((f) => f.source === 'manual'));
+      setHasCompletedScan(false);
+      setLastScanSummary(null);
+      setIsScanning(true);
+
+      const currentSnap = snapshotRef.current;
+      const snapAgeMs = currentSnap ? Date.now() - Date.parse(currentSnap.capturedAt) : Infinity;
+      const liveSnapshot =
+        currentSnap && Number.isFinite(snapAgeMs) && snapAgeMs >= 0 && snapAgeMs < SNAPSHOT_REUSE_MS
+          ? currentSnap
+          : (await refreshSnapshot()) ?? snapshotRef.current;
+
+      if (controller.signal.aborted) return;
+
+      if (!liveSnapshot) {
+        if (scanAbortRef.current === controller) scanAbortRef.current = null;
+        setIsScanning(false);
+        setScanError('Cannot start an Ollama scan because the tasklist could not be loaded.');
+        return;
       }
-      setIsScanning(false);
-    }
-  }, [activeTab, findings, handleSelectTab, refreshSnapshot, settings, showToast, snapshot]);
+
+      const candidates = prepareScanCandidates(
+        liveSnapshot.processes,
+        liveSnapshot.services,
+        activeSettings.includeStoppedServices
+      );
+      const totalRawEntries = candidates.reduce((acc, c) => acc + c.sourceIds.length, 0);
+
+      if (candidates.length === 0) {
+        if (scanAbortRef.current === controller) scanAbortRef.current = null;
+        setIsScanning(false);
+        setHasCompletedScan(true);
+        setLastScanCheckedCount(0);
+        setLastScanAt(new Date().toISOString());
+        return;
+      }
+
+      const batches = chunkCandidatesByBudget(candidates, activeSettings.batchSize);
+      setScanProgress({
+        completedBatches: 0,
+        totalBatches: batches.length,
+        processedCandidates: 0,
+        totalCandidates: candidates.length,
+        totalRawEntries,
+      });
+
+      const baseUrl = normalizeBaseUrl(activeSettings.ollamaUrl);
+      const model = activeSettings.model.trim();
+      const aiFindingIds = new Set<string>();
+      const warnings: string[] = [];
+      const summaries: string[] = [];
+      let processedCandidates = 0;
+      let successfulBatches = 0;
+
+      try {
+        for (let i = 0; i < batches.length; i++) {
+          if (controller.signal.aborted) return;
+          const batch = batches[i];
+          const messages = buildOllamaMessages(
+            batch,
+            activeSettings.customInstructions,
+            liveSnapshot.platform
+          );
+
+          let batchResult;
+          try {
+            batchResult = await runOllamaBatch({ baseUrl, model, messages }, controller.signal);
+          } catch (batchErr) {
+            if (controller.signal.aborted) return;
+            const isTransientMidScan =
+              i > 0 &&
+              successfulBatches > 0 &&
+              batchErr instanceof ApiError &&
+              batchErr.status >= 500 &&
+              !/could not connect|could not find ollama host/i.test(batchErr.message);
+            if (!isTransientMidScan) {
+              throw batchErr;
+            }
+            warnings.push(
+              `Batch ${i + 1} of ${batches.length} skipped: ${batchErr.message}`
+            );
+            setScanWarnings([...warnings]);
+            setScanProgress({
+              completedBatches: i + 1,
+              totalBatches: batches.length,
+              processedCandidates,
+              totalCandidates: candidates.length,
+              totalRawEntries,
+            });
+            continue;
+          }
+
+          if (controller.signal.aborted) return;
+
+          const parsed = parseOllamaScanResponse(
+            batchResult.rawContent,
+            batch,
+            liveSnapshot.processes,
+            liveSnapshot.services
+          );
+
+          if (!parsed.parsedOk) {
+            warnings.push(
+              `Batch ${i + 1} of ${batches.length}: "${model}" returned non-JSON text that could not be parsed.`
+            );
+            setScanWarnings([...warnings]);
+          } else {
+            successfulBatches += 1;
+            if (parsed.summary) summaries.push(parsed.summary);
+            if (parsed.findings.length > 0) {
+              for (const finding of parsed.findings) {
+                aiFindingIds.add(finding.id);
+              }
+              setFindings((prev) => mergeFindings(prev, parsed.findings));
+            }
+          }
+
+          processedCandidates += batch.length;
+          setScanProgress({
+            completedBatches: i + 1,
+            totalBatches: batches.length,
+            processedCandidates,
+            totalCandidates: candidates.length,
+            totalRawEntries,
+          });
+        }
+
+        if (successfulBatches === 0) {
+          setScanError(
+            `"${model}" did not return a usable JSON result for any batch. Try another model or a smaller batch size in Settings.`
+          );
+          return;
+        }
+
+        setHasCompletedScan(true);
+        setLastScanAt(new Date().toISOString());
+        setLastScanCheckedCount(totalRawEntries);
+        setLastScanSummary(summaries.length > 0 ? summaries[summaries.length - 1] : null);
+
+        const manualNow = findingsRef.current.filter(
+          (f) => f.source === 'manual' && !aiFindingIds.has(f.id)
+        ).length;
+        const totalFlagged = aiFindingIds.size + manualNow;
+
+        if (totalFlagged > 0) {
+          showToast(
+            `Scan complete · ${totalFlagged} flagged ${totalFlagged === 1 ? 'entry' : 'entries'}.`,
+            'info'
+          );
+        } else {
+          showToast('Scan complete · no suspicious entries flagged.', 'success');
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const msg = err instanceof Error ? err.message : 'Ollama scan failed.';
+        setScanError(msg);
+        if (activeTabRef.current !== 'virus') {
+          handleSelectTab('virus');
+        }
+
+        const isMissingModel =
+          (err instanceof ApiError && err.status === 404) ||
+          /not found|not installed/i.test(msg);
+        if (isMissingModel) {
+          const suggestController = new AbortController();
+          suggestAbortRef.current = suggestController;
+          void fetchInstalledOllamaModels(baseUrl, suggestController.signal)
+            .then((res) => {
+              if (suggestController.signal.aborted) return;
+              const alternatives = res.models
+                .filter((m) => !modelMatchesInstalled(model, m.name))
+                .slice(0, 6);
+              setSuggestedModels(alternatives);
+            })
+            .catch(() => {
+              // Ignore secondary lookup failures
+            });
+        }
+      } finally {
+        if (scanAbortRef.current === controller) {
+          scanAbortRef.current = null;
+          setIsScanning(false);
+        }
+      }
+    },
+    [handleSelectTab, refreshSnapshot, settings, showToast]
+  );
+
+  const startScanVoid = useCallback(() => {
+    void handleStartScan();
+  }, [handleStartScan]);
+
+  const refreshSnapshotVoid = useCallback(() => {
+    void refreshSnapshot();
+  }, [refreshSnapshot]);
+
+  const handleSelectModelAndRetry = useCallback(
+    (modelName: string) => {
+      const next: AppSettings = { ...settings, model: modelName };
+      setSettings(next);
+      saveSettings(next);
+      setSuggestedModels([]);
+      showToast(`Switched model to ${modelName}`, 'info');
+      void handleStartScan(next);
+    },
+    [handleStartScan, settings, showToast]
+  );
 
   const activeFlaggedCount = useMemo(() => {
-    return findings.filter((f) => {
-      const key = f.pid !== null ? `pid:${f.pid}` : f.id;
-      return !actionStates[key]?.terminated;
-    }).length;
+    return findings.filter((f) => !actionStates[getFindingActionKey(f)]?.terminated).length;
   }, [findings, actionStates]);
 
   return (
@@ -444,7 +636,7 @@ export default function App() {
         flaggedCount={activeFlaggedCount}
         isScanning={isScanning}
         onSelectTab={handleSelectTab}
-        onStartScan={() => void handleStartScan()}
+        onStartScan={startScanVoid}
         onStopScan={handleStopScan}
       />
 
@@ -459,6 +651,7 @@ export default function App() {
             scanProgress={scanProgress}
             scanError={scanError}
             scanWarnings={scanWarnings}
+            suggestedModels={suggestedModels}
             hasCompletedScan={hasCompletedScan}
             lastScanAt={lastScanAt}
             lastScanCheckedCount={lastScanCheckedCount}
@@ -468,18 +661,19 @@ export default function App() {
             toolStates={toolStates}
             elevationNoticeDismissed={elevationNoticeDismissed}
             isProtectedPid={isProtectedPid}
-            onDismissElevationNotice={() => setElevationNoticeDismissed(true)}
-            onRefreshSnapshot={() => void refreshSnapshot()}
-            onStartScan={() => void handleStartScan()}
+            onDismissElevationNotice={dismissElevationNotice}
+            onRefreshSnapshot={refreshSnapshotVoid}
+            onStartScan={startScanVoid}
+            onSelectModelAndRetry={handleSelectModelAndRetry}
             onStopScan={handleStopScan}
-            onOpenSettings={() => handleSelectTab('settings')}
-            onOpenTasklist={() => handleSelectTab('tasklist')}
-            onOpenPath={(k, p) => void handleOpenPath(k, p)}
-            onForceKill={(k, pid) => void handleForceKill(k, pid)}
+            onOpenSettings={openSettingsTab}
+            onOpenTasklist={openTasklistTab}
+            onOpenPath={handleOpenPath}
+            onForceKill={handleForceKill}
             onToggleManualFlag={handleToggleManualFlag}
             onRemoveFinding={handleRemoveFinding}
             onRequestConfirm={setConfirmRequest}
-            onLaunchTool={(id) => void handleLaunchTool(id)}
+            onLaunchTool={handleLaunchTool}
             onCopyText={copyText}
           />
         )}
@@ -493,13 +687,13 @@ export default function App() {
             searchEngine={settings.searchEngine}
             actionStates={actionStates}
             isProtectedPid={isProtectedPid}
-            onRefresh={() => void refreshSnapshot()}
-            onOpenPath={(k, p) => void handleOpenPath(k, p)}
-            onForceKill={(k, pid) => void handleForceKill(k, pid)}
+            onRefresh={refreshSnapshotVoid}
+            onOpenPath={handleOpenPath}
+            onForceKill={handleForceKill}
             onToggleManualFlag={handleToggleManualFlag}
             onRequestConfirm={setConfirmRequest}
             onCopyText={copyText}
-            onOpenVirusTab={() => handleSelectTab('virus')}
+            onOpenVirusTab={openVirusTab}
           />
         )}
 
@@ -507,7 +701,7 @@ export default function App() {
           <DiskCleanupView
             snapshot={snapshot}
             toolStates={toolStates}
-            onLaunchTool={(id) => void handleLaunchTool(id)}
+            onLaunchTool={handleLaunchTool}
             onCopyText={copyText}
           />
         )}
@@ -527,7 +721,7 @@ export default function App() {
           <span>ZENDERBYTE Virus Detection · Apache License 2.0 · Copyright 2026 OronNine (ZenderByte)</span>
           <button
             type="button"
-            onClick={() => handleSelectTab('settings')}
+            onClick={openSettingsTab}
             className="text-[#a1a1aa] hover:text-[#f3f4f6] underline-offset-4 hover:underline"
           >
             Notice &amp; Ollama settings
@@ -535,10 +729,7 @@ export default function App() {
         </div>
       </footer>
 
-      <ConfirmDialog
-        request={confirmRequest}
-        onClose={() => setConfirmRequest(null)}
-      />
+      <ConfirmDialog request={confirmRequest} onClose={closeConfirmDialog} />
 
       {toast && (
         <div

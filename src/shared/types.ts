@@ -57,7 +57,7 @@ export interface AppSettings {
   ollamaUrl: string;
   model: string;
   includeStoppedServices: boolean;
-  batchSize: 25 | 50 | 100 | 150;
+  batchSize: 15 | 25 | 50 | 100 | 150;
   searchEngine: SearchEngineId;
   customInstructions: string;
 }

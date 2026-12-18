@@ -1,10 +1,12 @@
 import { Check, ChevronDown, Copy, Loader2, RefreshCw } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCopiedState } from '../hooks/useCopiedState';
 import { fetchInstalledOllamaModels, fetchLegalNotice } from '../lib/api';
 import {
   ALLOWED_BATCH_SIZES,
   DEFAULT_SETTINGS,
   formatBytes,
+  modelMatchesInstalled,
   normalizeBaseUrl,
   SEARCH_ENGINES,
   validateSettings,
@@ -43,51 +45,78 @@ export function SettingsView({
   const [manualModelEntry, setManualModelEntry] = useState(true);
 
   const [noticeText, setNoticeText] = useState<string | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const { copiedKey, markCopied } = useCopiedState<'admin'>();
+  const copiedCmd = copiedKey === 'admin';
+
+  const modelsAbortRef = useRef<AbortController | null>(null);
+  const draftModelRef = useRef(draft.model);
+  const initialUrlRef = useRef(settings.ollamaUrl);
+
+  useEffect(() => {
+    draftModelRef.current = draft.model;
+  }, [draft.model]);
 
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
 
   useEffect(() => {
-    let active = true;
-    fetchLegalNotice()
+    const controller = new AbortController();
+    fetchLegalNotice(controller.signal)
       .then((res) => {
-        if (active) setNoticeText(res.notice);
+        if (!controller.signal.aborted) setNoticeText(res.notice);
       })
       .catch(() => {
-        // Leave empty if unavailable
+        // Leave empty if unavailable or aborted
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, []);
 
-  const handleLoadModels = async () => {
-    setSavedNotice(false);
-    setConnectionMessage(null);
-    const urlCheck = validateSettings({ ...draft, model: draft.model.trim() || 'placeholder' });
+  const loadModels = useCallback(async (rawUrl: string, silent: boolean) => {
+    if (!silent) {
+      setSavedNotice(false);
+      setConnectionMessage(null);
+    }
+    const urlCheck = validateSettings({
+      ...DEFAULT_SETTINGS,
+      ollamaUrl: rawUrl,
+      model: draftModelRef.current.trim() || 'placeholder',
+    });
     if (urlCheck.ollamaUrl) {
-      setErrors((prev) => ({ ...prev, ollamaUrl: urlCheck.ollamaUrl }));
+      if (!silent) {
+        setErrors((prev) => ({ ...prev, ollamaUrl: urlCheck.ollamaUrl }));
+      }
       return;
     }
-    setErrors((prev) => ({ ...prev, ollamaUrl: undefined }));
+    if (!silent) {
+      setErrors((prev) => ({ ...prev, ollamaUrl: undefined }));
+    }
+
+    modelsAbortRef.current?.abort();
+    const controller = new AbortController();
+    modelsAbortRef.current = controller;
     setLoadingModels(true);
+
     try {
-      const result = await fetchInstalledOllamaModels(normalizeBaseUrl(draft.ollamaUrl));
+      const result = await fetchInstalledOllamaModels(normalizeBaseUrl(rawUrl), controller.signal);
+      if (controller.signal.aborted) return;
+
       setModels(result.models);
       if (result.models.length === 0) {
         setManualModelEntry(true);
-        setConnectionMessage({
-          tone: 'error',
-          text: `Connected to ${result.baseUrl}, but no models are installed yet. Pull one with "ollama pull llama3.2".`,
-        });
+        if (!silent) {
+          setConnectionMessage({
+            tone: 'error',
+            text: `Connected to ${result.baseUrl}, but no models are installed yet. Pull one with "ollama pull llama3.2".`,
+          });
+        }
       } else {
         setManualModelEntry(false);
-        const currentExists = result.models.some((m) => m.name === draft.model.trim());
-        if (!currentExists && !draft.model.trim()) {
-          setDraft((prev) => ({ ...prev, model: result.models[0].name }));
-        } else if (!currentExists) {
+        const currentModel = draftModelRef.current.trim();
+        const currentMatched = result.models.some((m) => modelMatchesInstalled(currentModel, m.name));
+        if (!currentMatched && (!currentModel || !silent)) {
           setDraft((prev) => ({ ...prev, model: result.models[0].name }));
         }
         setErrors((prev) => ({ ...prev, model: undefined }));
@@ -99,14 +128,48 @@ export function SettingsView({
         });
       }
     } catch (err) {
-      setConnectionMessage({
-        tone: 'error',
-        text: err instanceof Error ? err.message : 'Could not connect to Ollama.',
-      });
+      if (controller.signal.aborted) return;
+      if (!silent) {
+        setConnectionMessage({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Could not connect to Ollama.',
+        });
+      }
     } finally {
-      setLoadingModels(false);
+      if (modelsAbortRef.current === controller) {
+        modelsAbortRef.current = null;
+        setLoadingModels(false);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    void loadModels(initialUrlRef.current, true);
+    return () => {
+      modelsAbortRef.current?.abort();
+      modelsAbortRef.current = null;
+    };
+  }, [loadModels]);
+
+  const handleLoadModels = () => {
+    void loadModels(draft.ollamaUrl, false);
   };
+
+  const isDirty = useMemo(() => {
+    return (
+      normalizeBaseUrl(draft.ollamaUrl) !== normalizeBaseUrl(settings.ollamaUrl) ||
+      draft.model.trim() !== settings.model.trim() ||
+      draft.batchSize !== settings.batchSize ||
+      draft.searchEngine !== settings.searchEngine ||
+      draft.includeStoppedServices !== settings.includeStoppedServices ||
+      draft.customInstructions.trim() !== settings.customInstructions.trim()
+    );
+  }, [draft, settings]);
+
+  const matchedInstalledModel = useMemo(
+    () => models.find((m) => modelMatchesInstalled(draft.model, m.name)) ?? null,
+    [draft.model, models]
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -248,7 +311,11 @@ export function SettingsView({
                   className="w-full h-10 pl-3.5 pr-9 rounded-lg border border-[#2c2c30] bg-[#0a0a0b] font-mono text-sm text-[#f3f4f6] appearance-none focus:border-[#3b82f6] focus:outline-none"
                 >
                   {!models.some((m) => m.name === draft.model) && draft.model.trim() && (
-                    <option value={draft.model}>{draft.model} (custom)</option>
+                    <option value={draft.model}>
+                      {matchedInstalledModel
+                        ? `${draft.model} (uses ${matchedInstalledModel.name})`
+                        : `${draft.model} (not installed)`}
+                    </option>
                   )}
                   {models.map((m) => {
                     const meta = [m.parameterSize, m.quantizationLevel, formatBytes(m.size)]
@@ -429,7 +496,7 @@ export function SettingsView({
             >
               Reset defaults
             </button>
-            {savedNotice && (
+            {savedNotice && !isDirty && (
               <span
                 role="status"
                 data-testid="settings-saved"
@@ -437,6 +504,15 @@ export function SettingsView({
               >
                 <Check className="w-4 h-4" aria-hidden="true" />
                 Settings saved
+              </span>
+            )}
+            {isDirty && (
+              <span
+                role="status"
+                data-testid="settings-unsaved"
+                className="text-xs sm:text-sm text-amber-400"
+              >
+                Unsaved changes — save before scanning
               </span>
             )}
           </div>
@@ -490,8 +566,7 @@ export function SettingsView({
                 type="button"
                 onClick={() => {
                   onCopyText(adminCommand, 'Admin launch command copied');
-                  setCopiedCmd(true);
-                  window.setTimeout(() => setCopiedCmd(false), 1500);
+                  markCopied('admin');
                 }}
                 aria-label="Copy Windows administrator launch command"
                 className="h-8 px-3 self-start inline-flex items-center gap-1.5 rounded-md border border-[#2c2c30] bg-[#141416] text-xs font-medium text-[#e4e4e7] hover:border-[#3b82f6] transition-colors"

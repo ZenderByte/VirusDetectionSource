@@ -2,7 +2,6 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { getDirectoryFromPath } from '../src/shared/ollamaUtils.ts';
 import {
   extractExecutableFromPathName,
@@ -28,18 +27,213 @@ import {
   WINDOWS_TOOLS,
 } from '../src/shared/windowsTools.ts';
 
-const execFileAsync = promisify(execFile);
+const SNAPSHOT_RECHECK_COOLDOWN_MS = 3_000;
+const LINUX_PROC_CONCURRENCY = 24;
+const WINDOWS_LAUNCHER_TIMEOUT_MS = 120_000;
+const CANCELLED_EXIT_CODE = 1223;
 
 const WIN_POWERSHELL_SCRIPT = [
   '$ErrorActionPreference = "SilentlyContinue"',
   '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-  '$procs = @(Get-CimInstance -ClassName Win32_Process | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, WorkingSetSize, Status)',
-  '$svcs = @(Get-CimInstance -ClassName Win32_Service | Select-Object Name, DisplayName, State, StartMode, PathName, ProcessId, Description, StartName)',
+  '$OutputEncoding = [System.Text.Encoding]::UTF8',
+  '$trimStr = { param($s, $n) if ($null -eq $s) { return $null }; $t = [string]$s; if ($t.Length -gt $n) { return $t.Substring(0, $n) }; return $t }',
+  '$procs = @(Get-CimInstance -ClassName Win32_Process | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, @{Name="CommandLine";Expression={& $trimStr $_.CommandLine 1024}}, WorkingSetSize, Status)',
+  '$svcs = @(Get-CimInstance -ClassName Win32_Service | Select-Object Name, DisplayName, State, StartMode, @{Name="PathName";Expression={& $trimStr $_.PathName 1024}}, ProcessId, @{Name="Description";Expression={& $trimStr $_.Description 300}}, StartName)',
   '@{ processes = $procs; services = $svcs } | ConvertTo-Json -Depth 4 -Compress',
 ].join('; ');
 
 let knownPathCache = new Set<string>();
 let knownDirCache = new Set<string>();
+let lastSnapshotAt = 0;
+let inFlightSnapshot: Promise<SystemSnapshot> | null = null;
+let cachedIsElevated: boolean | null = null;
+
+interface ExecFileResult {
+  stdout: string;
+  stderr: string;
+}
+
+interface ExecFileError extends Error {
+  code?: string | number | null;
+  killed?: boolean;
+  signal?: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+}
+
+function execFileChecked(
+  file: string,
+  args: string[],
+  options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean } = {}
+): Promise<ExecFileResult> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      file,
+      args,
+      {
+        encoding: 'utf8',
+        timeout: options.timeout ?? 15_000,
+        maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024,
+        windowsHide: options.windowsHide ?? true,
+      },
+      (err, stdout, stderr) => {
+        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        if (err) {
+          const enriched = Object.assign(err, {
+            stdout: outStr,
+            stderr: errStr,
+          }) as ExecFileError;
+          reject(enriched);
+          return;
+        }
+        resolve({ stdout: outStr, stderr: errStr });
+      }
+    );
+    // Close stdin immediately so non-interactive helpers like powershell.exe never wait for EOF.
+    child.stdin?.end();
+  });
+}
+
+function getSystemRoot(): string {
+  const raw = (process.env.SystemRoot || 'C:\\Windows').trim();
+  if (/[\u0000-\u001f"]/.test(raw) || !raw) {
+    return 'C:\\Windows';
+  }
+  return raw;
+}
+
+export function getWindowsPowerShellPath(systemRoot = 'C:\\Windows'): string {
+  return path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+function escapePowerShellSingleQuoted(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+export function encodePowerShellScript(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+export interface WindowsShellStartOptions {
+  filePath: string;
+  argumentsStr?: string;
+  elevate?: boolean;
+  workingDirectory?: string;
+}
+
+export function buildWindowsShellStartScript(options: WindowsShellStartOptions): string {
+  const lines = [
+    "$ErrorActionPreference = 'Stop'",
+    '$psi = New-Object System.Diagnostics.ProcessStartInfo',
+    `$psi.FileName = '${escapePowerShellSingleQuoted(options.filePath)}'`,
+    '$psi.UseShellExecute = $true',
+    '$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal',
+  ];
+
+  if (options.argumentsStr && options.argumentsStr.length > 0) {
+    lines.push(`$psi.Arguments = '${escapePowerShellSingleQuoted(options.argumentsStr)}'`);
+  }
+  if (options.workingDirectory && options.workingDirectory.length > 0) {
+    lines.push(
+      `$psi.WorkingDirectory = '${escapePowerShellSingleQuoted(options.workingDirectory)}'`
+    );
+  }
+  if (options.elevate) {
+    lines.push("$psi.Verb = 'runas'");
+  }
+
+  lines.push(
+    'try {',
+    '  $null = [System.Diagnostics.Process]::Start($psi)',
+    '} catch [System.ComponentModel.Win32Exception] {',
+    '  if ($_.Exception.NativeErrorCode -eq 1223) {',
+    "    [Console]::Error.WriteLine('CANCELLED_BY_USER')",
+    `    exit ${CANCELLED_EXIT_CODE}`,
+    '  }',
+    '  [Console]::Error.WriteLine($_.Exception.Message)',
+    '  exit 1',
+    '} catch {',
+    '  [Console]::Error.WriteLine($_.Exception.Message)',
+    '  exit 1',
+    '}'
+  );
+
+  return lines.join('\n');
+}
+
+export function buildPowerShellToolInnerScript(title: string, commandBody: string): string {
+  const safeTitle = escapePowerShellSingleQuoted(title);
+  return [
+    `$Host.UI.RawUI.WindowTitle = '${safeTitle}'`,
+    `Write-Host '=== ${safeTitle} ===' -ForegroundColor Cyan`,
+    "Write-Host ''",
+    'try {',
+    "  $sig = '[DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow(); [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd);'",
+    "  $win = Add-Type -MemberDefinition $sig -Name 'ZbWinFocus' -Namespace 'Zenderbyte' -PassThru -ErrorAction Stop",
+    '  $hwnd = $win::GetConsoleWindow()',
+    '  if ($hwnd -ne [IntPtr]::Zero) {',
+    '    $null = $win::ShowWindow($hwnd, 9)',
+    '    $null = $win::SetForegroundWindow($hwnd)',
+    '  }',
+    '} catch {}',
+    commandBody,
+    "Write-Host ''",
+    "Write-Host 'Command finished. You can close this window when done.' -ForegroundColor Green",
+  ].join('\n');
+}
+
+async function launchWindowsVisible(
+  options: WindowsShellStartOptions,
+  systemRoot: string
+): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
+  const outerScript = buildWindowsShellStartScript(options);
+  const outerEncoded = encodePowerShellScript(outerScript);
+  const psPath = getWindowsPowerShellPath(systemRoot);
+
+  try {
+    await execFileChecked(
+      psPath,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-InputFormat',
+        'None',
+        '-EncodedCommand',
+        outerEncoded,
+      ],
+      {
+        timeout: WINDOWS_LAUNCHER_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+      }
+    );
+    return { ok: true };
+  } catch (err) {
+    const e = err as ExecFileError;
+    const stderr = (e.stderr ?? '').trim();
+    if (
+      e.code === CANCELLED_EXIT_CODE ||
+      stderr.includes('CANCELLED_BY_USER') ||
+      /cancel(?:ed|led) by the user/i.test(stderr)
+    ) {
+      return { ok: false, cancelled: true, error: 'Administrator prompt was cancelled.' };
+    }
+    if (e.killed || e.signal === 'SIGTERM') {
+      return {
+        ok: false,
+        error: 'Timed out waiting for the Windows window or administrator prompt.',
+      };
+    }
+    if (e.code === 'ENOENT') {
+      return { ok: false, error: 'Windows PowerShell was not found in System32.' };
+    }
+    const detail = stderr || e.message || 'Unknown launch error.';
+    return { ok: false, error: detail.slice(0, 220) };
+  }
+}
 
 function normalizeForPlatform(target: string): string {
   const resolved = path.resolve(target);
@@ -60,6 +254,7 @@ function updateKnownPaths(processes: ProcessEntry[], services: ServiceEntry[]): 
   for (const svc of services) record(svc.executablePath);
   knownPathCache = nextPaths;
   knownDirCache = nextDirs;
+  lastSnapshotAt = Date.now();
 }
 
 function detectPlatform(): { platform: HostPlatform; label: string } {
@@ -70,15 +265,44 @@ function detectPlatform(): { platform: HostPlatform; label: string } {
 }
 
 async function checkIsElevated(): Promise<boolean> {
-  if (process.platform === 'win32') {
-    try {
-      await execFileAsync('net.exe', ['session'], { timeout: 4000, windowsHide: true });
-      return true;
-    } catch {
-      return false;
-    }
+  if (cachedIsElevated !== null) {
+    return cachedIsElevated;
   }
-  return typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+  if (process.platform === 'win32') {
+    const netPath = path.win32.join(getSystemRoot(), 'System32', 'net.exe');
+    try {
+      await execFileChecked(netPath, ['session'], { timeout: 4_000, windowsHide: true });
+      cachedIsElevated = true;
+    } catch {
+      cachedIsElevated = false;
+    }
+    return cachedIsElevated;
+  }
+  cachedIsElevated = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+  return cachedIsElevated;
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const runners: Promise<void>[] = [];
+  for (let i = 0; i < workerCount; i += 1) {
+    runners.push(
+      (async () => {
+        while (nextIndex < items.length) {
+          const current = nextIndex;
+          nextIndex += 1;
+          await worker(items[current]);
+        }
+      })()
+    );
+  }
+  await Promise.all(runners);
 }
 
 interface RawWinProcess {
@@ -108,20 +332,33 @@ async function collectWindowsSnapshot(): Promise<{
   warnings: string[];
 }> {
   const warnings: string[] = [];
+  const systemRoot = getSystemRoot();
+  const psPath = getWindowsPowerShellPath(systemRoot);
+  const tasklistPath = path.win32.join(systemRoot, 'System32', 'tasklist.exe');
+  const scPath = path.win32.join(systemRoot, 'System32', 'sc.exe');
 
   const [psResult, tasklistCsvResult, tasklistSvcResult] = await Promise.allSettled([
-    execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WIN_POWERSHELL_SCRIPT],
-      { maxBuffer: 64 * 1024 * 1024, timeout: 30_000, windowsHide: true }
+    execFileChecked(
+      psPath,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-InputFormat',
+        'None',
+        '-Command',
+        WIN_POWERSHELL_SCRIPT,
+      ],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 30_000, windowsHide: true }
     ),
-    execFileAsync('tasklist.exe', ['/v', '/fo', 'csv', '/nh'], {
-      maxBuffer: 32 * 1024 * 1024,
+    execFileChecked(tasklistPath, ['/v', '/fo', 'csv', '/nh'], {
+      maxBuffer: 8 * 1024 * 1024,
       timeout: 15_000,
       windowsHide: true,
     }),
-    execFileAsync('tasklist.exe', ['/svc', '/fo', 'csv', '/nh'], {
-      maxBuffer: 32 * 1024 * 1024,
+    execFileChecked(tasklistPath, ['/svc', '/fo', 'csv', '/nh'], {
+      maxBuffer: 8 * 1024 * 1024,
       timeout: 15_000,
       windowsHide: true,
     }),
@@ -196,7 +433,8 @@ async function collectWindowsSnapshot(): Promise<{
         .filter((rs) => typeof rs.Name === 'string' && rs.Name.trim().length > 0)
         .map((rs) => {
           const name = rs.Name!.trim();
-          const pidNum = typeof rs.ProcessId === 'number' && rs.ProcessId > 0 ? rs.ProcessId : null;
+          const pidNum =
+            typeof rs.ProcessId === 'number' && rs.ProcessId > 0 ? rs.ProcessId : null;
           const rawPathName = rs.PathName?.trim() || null;
           return {
             kind: 'service' as const,
@@ -207,7 +445,7 @@ async function collectWindowsSnapshot(): Promise<{
             status: rs.State?.trim() || 'Unknown',
             startMode: rs.StartMode?.trim() || null,
             user: rs.StartName?.trim() || null,
-            executablePath: extractExecutableFromPathName(rawPathName),
+            executablePath: extractExecutableFromPathName(rawPathName, systemRoot),
             rawPathName,
             description: rs.Description?.trim() || null,
           };
@@ -225,11 +463,15 @@ async function collectWindowsSnapshot(): Promise<{
 
   if (services.length === 0) {
     try {
-      const { stdout } = await execFileAsync('sc.exe', ['queryex', 'type=', 'all', 'state=', 'all'], {
-        maxBuffer: 32 * 1024 * 1024,
-        timeout: 15_000,
-        windowsHide: true,
-      });
+      const { stdout } = await execFileChecked(
+        scPath,
+        ['queryex', 'type=', 'all', 'state=', 'all'],
+        {
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: 15_000,
+          windowsHide: true,
+        }
+      );
       services = parseWindowsScQuery(stdout);
     } catch {
       warnings.push('Could not enumerate Windows services.');
@@ -245,49 +487,48 @@ async function collectLinuxSnapshot(): Promise<{
   warnings: string[];
 }> {
   const warnings: string[] = [];
-  const { stdout } = await execFileAsync(
+  const { stdout } = await execFileChecked(
     'ps',
     ['-eo', 'pid=,ppid=,user:32=,stat=,rss=,comm=,args='],
-    { maxBuffer: 32 * 1024 * 1024, timeout: 15_000 }
+    { maxBuffer: 16 * 1024 * 1024, timeout: 15_000 }
   );
 
   const processes = parseLinuxPsOutput(stdout);
 
-  await Promise.all(
-    processes.map(async (proc) => {
-      try {
-        const [exe, comm, cmdlineBuf] = await Promise.allSettled([
-          fs.readlink(`/proc/${proc.pid}/exe`),
-          fs.readFile(`/proc/${proc.pid}/comm`, 'utf8'),
-          fs.readFile(`/proc/${proc.pid}/cmdline`),
-        ]);
-        if (comm.status === 'fulfilled' && comm.value.trim()) {
-          proc.name = comm.value.trim();
-        }
-        if (exe.status === 'fulfilled' && exe.value.trim()) {
-          proc.executablePath = exe.value.trim();
-        }
-        if (cmdlineBuf.status === 'fulfilled' && cmdlineBuf.value.length > 0) {
-          const joined = cmdlineBuf.value
-            .toString('utf8')
-            .split('\0')
-            .filter(Boolean)
-            .join(' ')
-            .trim();
-          if (joined) proc.commandLine = joined;
-        }
-      } catch {
-        // Unreadable /proc entries belong to higher-privilege processes or exited threads.
+  await runWithConcurrency(processes, LINUX_PROC_CONCURRENCY, async (proc) => {
+    try {
+      const [exe, comm, cmdlineBuf] = await Promise.allSettled([
+        fs.readlink(`/proc/${proc.pid}/exe`),
+        fs.readFile(`/proc/${proc.pid}/comm`, 'utf8'),
+        fs.readFile(`/proc/${proc.pid}/cmdline`),
+      ]);
+      if (comm.status === 'fulfilled' && comm.value.trim()) {
+        proc.name = comm.value.trim();
       }
-    })
-  );
+      if (exe.status === 'fulfilled' && exe.value.trim()) {
+        proc.executablePath = exe.value.trim();
+      }
+      if (cmdlineBuf.status === 'fulfilled' && cmdlineBuf.value.length > 0) {
+        const joined = cmdlineBuf.value
+          .toString('utf8')
+          .split('\0')
+          .filter(Boolean)
+          .join(' ')
+          .trim()
+          .slice(0, 1_024);
+        if (joined) proc.commandLine = joined;
+      }
+    } catch {
+      // Unreadable /proc entries belong to higher-privilege processes or exited threads.
+    }
+  });
 
   let services: ServiceEntry[] = [];
   try {
-    const svcOut = await execFileAsync(
+    const svcOut = await execFileChecked(
       'systemctl',
       ['list-units', '--type=service', '--all', '--no-pager', '--no-legend', '--plain'],
-      { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 }
+      { maxBuffer: 8 * 1024 * 1024, timeout: 10_000 }
     );
     services = parseSystemctlServices(svcOut.stdout);
   } catch {
@@ -304,12 +545,12 @@ async function collectMacSnapshot(): Promise<{
 }> {
   const warnings: string[] = [];
   const [psRes, launchRes] = await Promise.allSettled([
-    execFileAsync('ps', ['-eo', 'pid=,ppid=,user=,state=,rss=,comm=,args='], {
-      maxBuffer: 32 * 1024 * 1024,
+    execFileChecked('ps', ['-eo', 'pid=,ppid=,user=,state=,rss=,comm=,args='], {
+      maxBuffer: 16 * 1024 * 1024,
       timeout: 15_000,
     }),
-    execFileAsync('launchctl', ['list'], {
-      maxBuffer: 16 * 1024 * 1024,
+    execFileChecked('launchctl', ['list'], {
+      maxBuffer: 8 * 1024 * 1024,
       timeout: 10_000,
     }),
   ]);
@@ -320,7 +561,7 @@ async function collectMacSnapshot(): Promise<{
   return { processes, services, warnings };
 }
 
-export async function collectSystemSnapshot(): Promise<SystemSnapshot> {
+async function performSystemSnapshot(): Promise<SystemSnapshot> {
   const { platform, label } = detectPlatform();
   const isElevated = await checkIsElevated();
 
@@ -333,9 +574,13 @@ export async function collectSystemSnapshot(): Promise<SystemSnapshot> {
     collected = await collectLinuxSnapshot();
   }
 
-  // Filter out the transient ps / powershell helper owned by this snapshot if still visible
+  // Filter out the transient ps / tasklist / powershell helper owned by this snapshot if still visible.
   const processes = collected.processes
-    .filter((p) => !(p.ppid === process.pid && (p.name === 'ps' || p.name === 'tasklist.exe')))
+    .filter((p) => {
+      if (p.ppid !== process.pid) return true;
+      const lowered = p.name.toLowerCase();
+      return lowered !== 'ps' && lowered !== 'tasklist.exe' && lowered !== 'powershell.exe';
+    })
     .sort((a, b) => (b.memoryBytes ?? -1) - (a.memoryBytes ?? -1));
 
   const services = collected.services.sort((a, b) => {
@@ -373,6 +618,15 @@ export async function collectSystemSnapshot(): Promise<SystemSnapshot> {
   };
 }
 
+export function collectSystemSnapshot(): Promise<SystemSnapshot> {
+  if (!inFlightSnapshot) {
+    inFlightSnapshot = performSystemSnapshot().finally(() => {
+      inFlightSnapshot = null;
+    });
+  }
+  return inFlightSnapshot;
+}
+
 export async function forceKillProcess(pid: unknown): Promise<KillResult> {
   const check = isSafeKillPid(pid, process.pid, process.ppid, process.platform);
   if (!check.ok) {
@@ -385,14 +639,15 @@ export async function forceKillProcess(pid: unknown): Promise<KillResult> {
   const safePid = pid as number;
 
   if (process.platform === 'win32') {
+    const taskkillPath = path.win32.join(getSystemRoot(), 'System32', 'taskkill.exe');
     try {
-      await execFileAsync('taskkill.exe', ['/F', '/PID', String(safePid)], {
+      await execFileChecked(taskkillPath, ['/F', '/PID', String(safePid)], {
         timeout: 10_000,
         windowsHide: true,
       });
       return { ok: true, pid: safePid, message: `Process ${safePid} forcefully terminated.` };
     } catch (err) {
-      const e = err as { stderr?: string; stdout?: string; message?: string };
+      const e = err as ExecFileError;
       const detail = `${e.stderr ?? ''} ${e.stdout ?? ''} ${e.message ?? ''}`.trim();
       if (/not found|no running instance/i.test(detail)) {
         return {
@@ -406,7 +661,8 @@ export async function forceKillProcess(pid: unknown): Promise<KillResult> {
         return {
           ok: false,
           pid: safePid,
-          message: 'Access denied. Restart ZENDERBYTE Virus Detection as Administrator to terminate this process.',
+          message:
+            'Access denied. Restart ZENDERBYTE Virus Detection as Administrator to terminate this process.',
         };
       }
       return {
@@ -480,7 +736,11 @@ export async function openProcessPath(rawTargetPath: unknown): Promise<OpenPathR
   const resolved = path.resolve(trimmed);
   const normalized = normalizeForPlatform(resolved);
 
-  if (knownPathCache.size === 0 || (!knownPathCache.has(normalized) && !knownDirCache.has(normalized))) {
+  const isUnknown = !knownPathCache.has(normalized) && !knownDirCache.has(normalized);
+  if (
+    knownPathCache.size === 0 ||
+    (isUnknown && Date.now() - lastSnapshotAt > SNAPSHOT_RECHECK_COOLDOWN_MS)
+  ) {
     await collectSystemSnapshot();
   }
 
@@ -523,21 +783,24 @@ export async function openProcessPath(rawTargetPath: unknown): Promise<OpenPathR
   const directory = isDirectory ? targetToReveal : path.dirname(targetToReveal);
 
   if (process.platform === 'win32') {
-    const args = isDirectory ? [targetToReveal] : [`/select,${targetToReveal}`];
-    try {
-      await execFileAsync('explorer.exe', args, { timeout: 6000 });
-    } catch (err) {
-      const e = err as NodeJS.ErrnoException & { code?: string | number };
-      // Windows explorer.exe routinely exits with status code 1 even after opening successfully.
-      if (e.code === 'ENOENT' || e.code === 'EACCES') {
-        return {
-          ok: false,
-          opened: false,
-          resolvedPath: targetToReveal,
-          directory,
-          message: 'Could not launch File Explorer.',
-        };
-      }
+    const systemRoot = getSystemRoot();
+    const explorerPath = path.win32.join(systemRoot, 'explorer.exe');
+    const safeQuoted = targetToReveal.replace(/"/g, '');
+    const res = await launchWindowsVisible(
+      {
+        filePath: explorerPath,
+        argumentsStr: isDirectory ? `"${safeQuoted}"` : `/select,"${safeQuoted}"`,
+      },
+      systemRoot
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        opened: false,
+        resolvedPath: targetToReveal,
+        directory,
+        message: `Could not launch File Explorer: ${res.error ?? 'unknown error'}`,
+      };
     }
     return {
       ok: true,
@@ -550,8 +813,9 @@ export async function openProcessPath(rawTargetPath: unknown): Promise<OpenPathR
 
   if (process.platform === 'darwin') {
     try {
-      await execFileAsync('open', isDirectory ? [targetToReveal] : ['-R', targetToReveal], {
-        timeout: 6000,
+      await execFileChecked('open', isDirectory ? [targetToReveal] : ['-R', targetToReveal], {
+        timeout: 6_000,
+        windowsHide: false,
       });
       return {
         ok: true,
@@ -607,32 +871,6 @@ export async function openProcessPath(rawTargetPath: unknown): Promise<OpenPathR
   }
 }
 
-function spawnDetachedChecked(command: string, args: string[]): Promise<{ ok: boolean; error?: string }> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const child = spawn(command, args, {
-      detached: true,
-      stdio: 'ignore',
-      shell: false,
-    });
-    child.once('error', (err: NodeJS.ErrnoException) => {
-      if (settled) return;
-      settled = true;
-      resolve({ ok: false, error: err.code === 'ENOENT' ? `${command} was not found.` : err.message });
-    });
-    setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.unref();
-      resolve({ ok: true });
-    }, 180);
-  });
-}
-
-function encodePowerShellScript(script: string): string {
-  return Buffer.from(script, 'utf16le').toString('base64');
-}
-
 export async function launchWindowsTool(rawToolId: unknown): Promise<LaunchToolResult> {
   if (!isValidWindowsToolId(rawToolId)) {
     return {
@@ -645,15 +883,15 @@ export async function launchWindowsTool(rawToolId: unknown): Promise<LaunchToolR
   }
 
   const spec = WINDOWS_TOOLS[rawToolId];
-  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
-  const userTemp =
+  const systemRoot = getSystemRoot();
+  const rawUserTemp =
     process.env.TEMP ||
     process.env.TMP ||
-    (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Temp') : os.tmpdir());
+    (process.env.LOCALAPPDATA ? path.win32.join(process.env.LOCALAPPDATA, 'Temp') : os.tmpdir());
+  const userTemp = rawUserTemp.trim().replace(/[\u0000-\u001f"]/g, '');
 
-  const resolvedCommand = rawToolId === 'folder_user_temp' && process.platform === 'win32'
-    ? userTemp
-    : spec.command;
+  const resolvedCommand =
+    rawToolId === 'folder_user_temp' && process.platform === 'win32' ? userTemp : spec.command;
 
   if (process.platform !== 'win32') {
     return {
@@ -666,48 +904,91 @@ export async function launchWindowsTool(rawToolId: unknown): Promise<LaunchToolR
     };
   }
 
-  const launchVisiblePowerShell = async (
-    innerScript: string,
+  const alreadyElevated = await checkIsElevated();
+  const psPath = getWindowsPowerShellPath(systemRoot);
+  const explorerPath = path.win32.join(systemRoot, 'explorer.exe');
+
+  const launchPowerShellCommand = async (
+    title: string,
+    commandBody: string,
     label: string,
-    elevate: boolean
-  ) => {
-    const encoded = encodePowerShellScript(innerScript);
-    const verb = elevate ? ' -Verb RunAs' : '';
-    const launcher = `Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoExit','-NoProfile','-EncodedCommand','${encoded}'${verb}`;
-    const res = await spawnDetachedChecked('powershell.exe', [
-      '-NoProfile',
-      '-WindowStyle',
-      'Hidden',
-      '-Command',
-      launcher,
-    ]);
+    needsAdmin: boolean
+  ): Promise<LaunchToolResult> => {
+    const innerScript = buildPowerShellToolInnerScript(title, commandBody);
+    const innerEncoded = encodePowerShellScript(innerScript);
+    const res = await launchWindowsVisible(
+      {
+        filePath: psPath,
+        argumentsStr: `-NoExit -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${innerEncoded}`,
+        elevate: needsAdmin && !alreadyElevated,
+      },
+      systemRoot
+    );
+    if (res.ok) {
+      return {
+        ok: true,
+        launched: true,
+        toolId: spec.id,
+        command: resolvedCommand,
+        message: `Opened a PowerShell window running ${label}.`,
+      };
+    }
+    return {
+      ok: false,
+      launched: false,
+      toolId: spec.id,
+      command: resolvedCommand,
+      message: res.cancelled
+        ? res.error ?? 'Administrator prompt was cancelled.'
+        : `Could not launch ${label}: ${res.error ?? 'unknown error'}`,
+    };
+  };
+
+  const launchExplorerFolder = async (dir: string): Promise<LaunchToolResult> => {
+    const safeDir = dir.replace(/[\u0000-\u001f"]/g, '');
+    if (!safeDir) {
+      return {
+        ok: false,
+        launched: false,
+        toolId: spec.id,
+        command: dir,
+        message: 'Folder path could not be resolved.',
+      };
+    }
+    const res = await launchWindowsVisible(
+      {
+        filePath: explorerPath,
+        argumentsStr: `"${safeDir}"`,
+      },
+      systemRoot
+    );
     return res.ok
       ? {
           ok: true,
           launched: true,
           toolId: spec.id,
-          command: resolvedCommand,
-          message: `Opened a PowerShell window running ${label}.`,
+          command: safeDir,
+          message: `Opened ${safeDir} in File Explorer.`,
         }
       : {
           ok: false,
           launched: false,
           toolId: spec.id,
-          command: resolvedCommand,
-          message: `Could not launch ${label}: ${res.error ?? 'unknown error'}`,
+          command: safeDir,
+          message: `Could not open ${safeDir}: ${res.error ?? 'unknown error'}`,
         };
   };
 
   switch (spec.id) {
     case 'mrt': {
-      // MRT.exe carries a requireAdministrator manifest; launching via Start-Process handles UAC cleanly.
-      const res = await spawnDetachedChecked('powershell.exe', [
-        '-NoProfile',
-        '-WindowStyle',
-        'Hidden',
-        '-Command',
-        'Start-Process -FilePath (Join-Path $env:SystemRoot "System32\\MRT.exe") -Verb RunAs',
-      ]);
+      const mrtPath = path.win32.join(systemRoot, 'System32', 'MRT.exe');
+      const res = await launchWindowsVisible(
+        {
+          filePath: mrtPath,
+          elevate: !alreadyElevated,
+        },
+        systemRoot
+      );
       return res.ok
         ? {
             ok: true,
@@ -721,71 +1002,91 @@ export async function launchWindowsTool(rawToolId: unknown): Promise<LaunchToolR
             launched: false,
             toolId: spec.id,
             command: resolvedCommand,
-            message: `Could not open MRT: ${res.error ?? 'unknown error'}`,
+            message: res.cancelled
+              ? res.error ?? 'Administrator prompt was cancelled.'
+              : `Could not open MRT: ${res.error ?? 'unknown error'}`,
           };
     }
 
     case 'defender_full_scan':
-      return launchVisiblePowerShell(
+      return launchPowerShellCommand(
+        'ZENDERBYTE - Windows Security Full Scan',
         [
-          'Write-Host "ZENDERBYTE Virus Detection - Starting Windows Security Full Scan..." -ForegroundColor Cyan',
+          "Write-Host 'Starting Windows Security full scan. This can take a while...'",
           '$mp = Join-Path $env:ProgramFiles "Windows Defender\\MpCmdRun.exe"',
-          'if (Test-Path $mp) { & $mp -Scan -ScanType 2 } else { Start-MpScan -ScanType FullScan }',
-        ].join('; '),
+          'if (Test-Path -LiteralPath $mp) { & $mp -Scan -ScanType 2 } else { Start-MpScan -ScanType FullScan }',
+        ].join('\n'),
         'Windows Security full scan',
         false
       );
 
     case 'sfc_scannow':
-      return launchVisiblePowerShell(
-        'Write-Host "ZENDERBYTE Virus Detection - Running sfc /scannow..." -ForegroundColor Cyan; sfc /scannow',
+      return launchPowerShellCommand(
+        'ZENDERBYTE - sfc /scannow',
+        [
+          "Write-Host 'Running System File Checker (sfc /scannow)...'",
+          '& (Join-Path $env:SystemRoot "System32\\sfc.exe") /scannow',
+        ].join('\n'),
         'sfc /scannow',
         true
       );
 
     case 'dism_restore_health':
-      return launchVisiblePowerShell(
-        'Write-Host "ZENDERBYTE Virus Detection - Running DISM /Online /Cleanup-Image /RestoreHealth..." -ForegroundColor Cyan; DISM /Online /Cleanup-Image /RestoreHealth',
+      return launchPowerShellCommand(
+        'ZENDERBYTE - DISM RestoreHealth',
+        [
+          "Write-Host 'Running DISM /Online /Cleanup-Image /RestoreHealth...'",
+          '& (Join-Path $env:SystemRoot "System32\\DISM.exe") /Online /Cleanup-Image /RestoreHealth',
+        ].join('\n'),
         'DISM /Online /Cleanup-Image /RestoreHealth',
         true
       );
 
     case 'chkdsk_system':
-      return launchVisiblePowerShell(
-        'Write-Host "ZENDERBYTE Virus Detection - Running chkdsk C: /f /r..." -ForegroundColor Cyan; chkdsk C: /f /r',
-        'chkdsk C: /f /r',
+      return launchPowerShellCommand(
+        'ZENDERBYTE - Check Disk (chkdsk)',
+        [
+          "$drive = if ($env:SystemDrive -match '^[A-Za-z]:$') { $env:SystemDrive } else { 'C:' }",
+          'Write-Host "Running chkdsk $drive /f /r..."',
+          '& (Join-Path $env:SystemRoot "System32\\chkdsk.exe") $drive /f /r',
+        ].join('\n'),
+        'chkdsk /f /r',
         true
       );
 
-    case 'folder_windows_temp': {
-      const dir = path.join(systemRoot, 'Temp');
-      const res = await spawnDetachedChecked('explorer.exe', [dir]);
-      return res.ok
-        ? { ok: true, launched: true, toolId: spec.id, command: dir, message: `Opened ${dir} in File Explorer.` }
-        : { ok: false, launched: false, toolId: spec.id, command: dir, message: `Could not open ${dir}.` };
-    }
+    case 'folder_windows_temp':
+      return launchExplorerFolder(path.win32.join(systemRoot, 'Temp'));
 
-    case 'folder_user_temp': {
-      const res = await spawnDetachedChecked('explorer.exe', [userTemp]);
-      return res.ok
-        ? { ok: true, launched: true, toolId: spec.id, command: userTemp, message: `Opened ${userTemp} in File Explorer.` }
-        : { ok: false, launched: false, toolId: spec.id, command: userTemp, message: `Could not open ${userTemp}.` };
-    }
+    case 'folder_user_temp':
+      return launchExplorerFolder(userTemp);
 
-    case 'folder_prefetch': {
-      const dir = path.join(systemRoot, 'Prefetch');
-      const res = await spawnDetachedChecked('explorer.exe', [dir]);
-      return res.ok
-        ? { ok: true, launched: true, toolId: spec.id, command: dir, message: `Opened ${dir} in File Explorer.` }
-        : { ok: false, launched: false, toolId: spec.id, command: dir, message: `Could not open ${dir}.` };
-    }
+    case 'folder_prefetch':
+      return launchExplorerFolder(path.win32.join(systemRoot, 'Prefetch'));
 
     case 'disk_cleanup': {
-      const cleanmgrPath = path.join(systemRoot, 'System32', 'cleanmgr.exe');
-      const res = await spawnDetachedChecked(cleanmgrPath, []);
+      const cleanmgrPath = path.win32.join(systemRoot, 'System32', 'cleanmgr.exe');
+      const res = await launchWindowsVisible(
+        {
+          filePath: cleanmgrPath,
+          elevate: false,
+        },
+        systemRoot
+      );
       return res.ok
-        ? { ok: true, launched: true, toolId: spec.id, command: resolvedCommand, message: 'Launched Windows Disk Cleanup.' }
-        : { ok: false, launched: false, toolId: spec.id, command: resolvedCommand, message: `Could not open Disk Cleanup: ${res.error ?? 'unknown error'}` };
+        ? {
+            ok: true,
+            launched: true,
+            toolId: spec.id,
+            command: resolvedCommand,
+            message: 'Launched Windows Disk Cleanup.',
+          }
+        : {
+            ok: false,
+            launched: false,
+            toolId: spec.id,
+            command: resolvedCommand,
+            message: `Could not open Disk Cleanup: ${res.error ?? 'unknown error'}`,
+          };
     }
   }
 }

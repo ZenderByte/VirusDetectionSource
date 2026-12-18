@@ -11,7 +11,7 @@ import type {
   SettingsValidationErrors,
 } from './types.ts';
 
-export const ALLOWED_BATCH_SIZES = [25, 50, 100, 150] as const;
+export const ALLOWED_BATCH_SIZES = [15, 25, 50, 100, 150] as const;
 
 export const SEARCH_ENGINES: Record<
   SearchEngineId,
@@ -39,7 +39,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ollamaUrl: 'http://127.0.0.1:11434',
   model: 'llama3.2',
   includeStoppedServices: true,
-  batchSize: 50,
+  batchSize: 25,
   searchEngine: 'google',
   customInstructions: '',
 };
@@ -109,6 +109,16 @@ export function normalizeBaseUrl(rawUrl: string): string {
   return rawUrl.trim().replace(/\/+$/, '');
 }
 
+export function modelMatchesInstalled(configuredModel: string, installedName: string): boolean {
+  const target = configuredModel.trim().toLowerCase();
+  const candidate = installedName.trim().toLowerCase();
+  if (!target || !candidate) return false;
+  if (target === candidate) return true;
+  if (!target.includes(':') && candidate === `${target}:latest`) return true;
+  if (!candidate.includes(':') && target === `${candidate}:latest`) return true;
+  return false;
+}
+
 function truncateText(value: string | null | undefined, maxLen: number): string | null {
   if (!value) return null;
   const compact = value.replace(/\s+/g, ' ').trim();
@@ -152,7 +162,7 @@ export function prepareScanCandidates(
       existing.pids.push(proc.pid);
       existing.sourceIds.push(proc.id);
       if (!existing.commandExcerpt && proc.commandLine) {
-        existing.commandExcerpt = truncateText(proc.commandLine, 180);
+        existing.commandExcerpt = truncateText(proc.commandLine, 140);
       }
       continue;
     }
@@ -166,7 +176,7 @@ export function prepareScanCandidates(
       user: proc.user,
       hostedServices: sortedHosted,
       executablePath: proc.executablePath,
-      commandExcerpt: truncateText(proc.commandLine, 180),
+      commandExcerpt: truncateText(proc.commandLine, 140),
       sourceIds: [proc.id],
     };
     processGroups.set(key, candidate);
@@ -188,8 +198,8 @@ export function prepareScanCandidates(
       user: svc.user,
       hostedServices: [],
       executablePath: svc.executablePath,
-      commandExcerpt: truncateText(svc.rawPathName, 180),
-      description: truncateText(svc.description, 120),
+      commandExcerpt: truncateText(svc.rawPathName, 140),
+      description: truncateText(svc.description, 90),
       sourceIds: [svc.id],
     });
   }
@@ -204,6 +214,49 @@ export function chunkArray<T>(items: T[], chunkSize: number): T[][] {
     chunks.push(items.slice(i, i + safeSize));
   }
   return chunks;
+}
+
+function estimateCandidateLineChars(c: ScanCandidate): number {
+  return (
+    80 +
+    c.name.length +
+    (c.displayName?.length ?? 0) +
+    (c.executablePath?.length ?? 0) +
+    (c.commandExcerpt?.length ?? 0) +
+    (c.description?.length ?? 0) +
+    c.hostedServices.slice(0, 8).reduce((sum, s) => sum + s.length + 3, 0) +
+    Math.min(c.pids.length, 6) * 7
+  );
+}
+
+export function chunkCandidatesByBudget(
+  candidates: ScanCandidate[],
+  maxCount: number,
+  maxChars = 12_000
+): ScanCandidate[][] {
+  const safeCount = Math.max(1, Math.floor(maxCount));
+  const safeChars = Math.max(1_000, Math.floor(maxChars));
+  const batches: ScanCandidate[][] = [];
+  let current: ScanCandidate[] = [];
+  let currentChars = 0;
+
+  for (const candidate of candidates) {
+    const est = estimateCandidateLineChars(candidate);
+    if (
+      current.length > 0 &&
+      (current.length >= safeCount || currentChars + est > safeChars)
+    ) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(candidate);
+    currentChars += est;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
 }
 
 export function buildOllamaMessages(
@@ -242,8 +295,8 @@ export function buildOllamaMessages(
     if (c.displayName) parts.push(`display=${JSON.stringify(c.displayName)}`);
     if (c.pids.length > 0) {
       const pidPreview =
-        c.pids.length > 8
-          ? `${c.pids.slice(0, 8).join(',')}(+${c.pids.length - 8} more)`
+        c.pids.length > 6
+          ? `${c.pids.slice(0, 6).join(',')}(+${c.pids.length - 6})`
           : c.pids.join(',');
       parts.push(`pids=[${pidPreview}]`);
     }
@@ -251,7 +304,7 @@ export function buildOllamaMessages(
     if (c.startMode) parts.push(`start=${JSON.stringify(c.startMode)}`);
     if (c.user) parts.push(`user=${JSON.stringify(c.user)}`);
     if (c.hostedServices.length > 0) {
-      parts.push(`services=${JSON.stringify(c.hostedServices.slice(0, 12))}`);
+      parts.push(`services=${JSON.stringify(c.hostedServices.slice(0, 8))}`);
     }
     parts.push(`path=${c.executablePath ? JSON.stringify(c.executablePath) : 'unknown'}`);
     if (c.commandExcerpt && c.commandExcerpt !== c.executablePath) {
@@ -281,39 +334,59 @@ function normalizeRisk(value: unknown): RiskLevel {
   return 'medium';
 }
 
-function extractJsonPayload(rawText: string): unknown {
+function tryParseJsonLoose(text: string): unknown | undefined {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // Strip trailing commas before closing brackets/braces produced by smaller local models
+    const withoutTrailingCommas = text.replace(/,\s*([}\]])/g, '$1');
+    if (withoutTrailingCommas !== text) {
+      try {
+        return JSON.parse(withoutTrailingCommas);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+}
+
+export function extractJsonPayload(rawText: string): unknown {
   let cleaned = rawText
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .trim();
 
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch && fenceMatch[1]) {
-    cleaned = fenceMatch[1].trim();
+  // Handle reasoning models whose output omitted a closing </think> tag before a JSON block
+  if (/^<think>/i.test(cleaned)) {
+    const afterThink = cleaned.replace(/^<think>/i, '').trim();
+    const jsonStart = afterThink.search(/```(?:json)?\s*[\[{]|[\[{]\s*"suspicious"/i);
+    cleaned = jsonStart !== -1 ? afterThink.slice(jsonStart).trim() : afterThink;
   }
 
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      try {
-        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
-      } catch {
-        // Fall through to array extraction
-      }
-    }
-    const firstBracket = cleaned.indexOf('[');
-    const lastBracket = cleaned.lastIndexOf(']');
-    if (firstBracket !== -1 && lastBracket > firstBracket) {
-      try {
-        return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
-      } catch {
-        return null;
-      }
-    }
-    return null;
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    const fromFence = tryParseJsonLoose(fenceMatch[1].trim());
+    if (fromFence !== undefined) return fromFence;
   }
+
+  const direct = tryParseJsonLoose(cleaned);
+  if (direct !== undefined) return direct;
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const obj = tryParseJsonLoose(cleaned.slice(firstBrace, lastBrace + 1));
+    if (obj !== undefined) return obj;
+  }
+
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    const arr = tryParseJsonLoose(cleaned.slice(firstBracket, lastBracket + 1));
+    if (arr !== undefined) return arr;
+  }
+
+  return null;
 }
 
 function toFinitePid(value: unknown): number | null {
@@ -321,6 +394,9 @@ function toFinitePid(value: unknown): number | null {
   if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
     const parsed = Number.parseInt(value.trim(), 10);
     if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    return toFinitePid(value[0]);
   }
   return null;
 }
@@ -330,6 +406,21 @@ export interface ParsedBatchOutcome {
   summary: string | null;
   parsedOk: boolean;
 }
+
+const FINDING_LIST_KEYS = [
+  'suspicious',
+  'flagged',
+  'findings',
+  'suspicious_entries',
+  'suspiciousEntries',
+  'flagged_items',
+  'items',
+  'results',
+  'entries',
+  'threats',
+  'alerts',
+  'processes',
+] as const;
 
 export function parseOllamaScanResponse(
   rawText: string,
@@ -343,26 +434,36 @@ export function parseOllamaScanResponse(
   }
 
   const record = payload as Record<string, unknown>;
-  const rawList = Array.isArray(payload)
-    ? payload
-    : Array.isArray(record.suspicious)
-      ? record.suspicious
-      : Array.isArray(record.flagged)
-        ? record.flagged
-        : Array.isArray(record.items)
-          ? record.items
-          : Array.isArray(record.results)
-            ? record.results
-            : null;
-
-  if (!rawList) {
-    return { findings: [], summary: typeof record.summary === 'string' ? record.summary.trim() : null, parsedOk: false };
-  }
-
   const summary =
     typeof record.summary === 'string' && record.summary.trim().length > 0
       ? record.summary.trim().slice(0, 400)
       : null;
+
+  let rawList: unknown[] | null = Array.isArray(payload) ? payload : null;
+  if (!rawList) {
+    for (const key of FINDING_LIST_KEYS) {
+      const value = record[key];
+      if (Array.isArray(value)) {
+        rawList = value;
+        break;
+      }
+      if (value && typeof value === 'object' && ('name' in value || 'ref' in value)) {
+        rawList = [value];
+        break;
+      }
+    }
+  }
+
+  if (!rawList) {
+    // Handle models that return a single finding object at the root or a clean summary-only object
+    if (typeof record.name === 'string' && record.name.trim()) {
+      rawList = [record];
+    } else if (summary !== null || Object.keys(record).length === 0) {
+      return { findings: [], summary, parsedOk: true };
+    } else {
+      return { findings: [], summary: null, parsedOk: false };
+    }
+  }
 
   const candidateByRef = new Map<string, ScanCandidate>();
   for (const c of candidates) {
@@ -375,18 +476,36 @@ export function parseOllamaScanResponse(
   const findings: ScanFinding[] = [];
 
   for (const entry of rawList) {
-    if (!entry || typeof entry !== 'object') continue;
-    const item = entry as Record<string, unknown>;
-    const rawName = typeof item.name === 'string' ? item.name.trim() : '';
+    let item: Record<string, unknown>;
+    if (typeof entry === 'string') {
+      const trimmedEntry = entry.trim();
+      if (!trimmedEntry) continue;
+      item = { name: trimmedEntry };
+    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      item = entry as Record<string, unknown>;
+    } else {
+      continue;
+    }
+
+    const rawName =
+      typeof item.name === 'string'
+        ? item.name.trim()
+        : typeof item.process === 'string'
+          ? item.process.trim()
+          : typeof item.service === 'string'
+            ? item.service.trim()
+            : '';
     const rawRef = typeof item.ref === 'string' ? item.ref.trim().toUpperCase() : '';
-    const rawPid = toFinitePid(item.pid);
-    const risk = normalizeRisk(item.risk ?? item.severity);
+    const rawPid = toFinitePid(item.pid ?? item.pids);
+    const risk = normalizeRisk(item.risk ?? item.severity ?? item.level);
     const rawReason =
       typeof item.reason === 'string' && item.reason.trim()
         ? item.reason.trim()
         : typeof item.explanation === 'string' && item.explanation.trim()
           ? item.explanation.trim()
-          : 'Flagged by the configured Ollama model for manual review.';
+          : typeof item.description === 'string' && item.description.trim()
+            ? item.description.trim()
+            : 'Flagged by the configured Ollama model for manual review.';
     const reason = rawReason.slice(0, 500);
 
     if (!rawName && !rawRef && rawPid === null) continue;
@@ -445,7 +564,12 @@ export function parseOllamaScanResponse(
           if (candidate.kind === 'process') {
             const proc = procById.get(sourceId);
             if (!proc) continue;
-            if (rawPid !== null && candidate.sourceIds.length > 1 && proc.pid !== rawPid) {
+            if (
+              rawPid !== null &&
+              candidate.sourceIds.length > 1 &&
+              candidate.pids.includes(rawPid) &&
+              proc.pid !== rawPid
+            ) {
               continue;
             }
             findings.push({

@@ -1,5 +1,5 @@
 import { Check, Copy, FolderOpen, HardDrive, Loader2, ShieldAlert } from 'lucide-react';
-import { useState } from 'react';
+import { useCopiedState } from '../hooks/useCopiedState';
 import type { SystemSnapshot } from '../shared/types';
 import { CLEANUP_TOOLS } from '../shared/windowsTools';
 import type { WindowsToolId } from '../shared/windowsTools';
@@ -18,16 +18,13 @@ export function DiskCleanupView({
   onLaunchTool,
   onCopyText,
 }: DiskCleanupViewProps) {
-  const [copiedId, setCopiedId] = useState<WindowsToolId | null>(null);
+  const { copiedKey: copiedId, markCopied } = useCopiedState<WindowsToolId>();
   const isWindows = snapshot?.platform === 'win32';
 
   const handleCopy = (id: WindowsToolId, command: string, label: string) => {
     const noun = id === 'disk_cleanup' ? 'command' : 'path';
     onCopyText(command, `Copied ${label} ${noun}`);
-    setCopiedId(id);
-    window.setTimeout(() => {
-      setCopiedId((prev) => (prev === id ? null : prev));
-    }, 1500);
+    markCopied(id);
   };
 
   return (

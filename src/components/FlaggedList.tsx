@@ -1,5 +1,6 @@
 import { Check, ChevronDown, ChevronRight, Copy } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useCopiedState } from '../hooks/useCopiedState';
 import { formatBytes } from '../shared/ollamaUtils';
 import type { RiskLevel, ScanFinding, SearchEngineId } from '../shared/types';
 import { ActionButtons } from './ActionButtons';
@@ -44,8 +45,22 @@ export function FlaggedList({
   subtitle,
 }: FlaggedListProps) {
   const [riskFilter, setRiskFilter] = useState<RiskFilter>('all');
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const { copiedKey: copiedId, markCopied } = useCopiedState<string>();
+
+  useEffect(() => {
+    const activeIds = new Set(findings.map((f) => f.id));
+    setExpandedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (activeIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [findings]);
 
   const counts = useMemo(() => {
     let high = 0;
@@ -73,15 +88,17 @@ export function FlaggedList({
   }, [findings, riskFilter]);
 
   const toggleExpanded = (id: string) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
 
   const handleCopyName = (finding: ScanFinding) => {
     onCopyText(finding.name, 'Exact name copied');
-    setCopiedId(finding.id);
-    window.setTimeout(() => {
-      setCopiedId((prev) => (prev === finding.id ? null : prev));
-    }, 1500);
+    markCopied(finding.id);
   };
 
   return (
@@ -167,7 +184,7 @@ export function FlaggedList({
             const rowKey = finding.pid !== null ? `pid:${finding.pid}` : finding.id;
             const actionState = actionStates[rowKey];
             const riskInfo = RISK_META[finding.risk];
-            const isExpanded = Boolean(expandedIds[finding.id]);
+            const isExpanded = expandedIds.has(finding.id);
             const hasExtraDetails = Boolean(
               (finding.commandLine && finding.commandLine !== finding.executablePath) ||
                 finding.hostedServices.length > 0

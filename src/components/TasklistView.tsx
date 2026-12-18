@@ -1,5 +1,14 @@
 import { ChevronDown, ChevronRight, RefreshCw, Search, X } from 'lucide-react';
-import { Fragment, useMemo, useState } from 'react';
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { formatBytes } from '../shared/ollamaUtils';
 import type {
   ProcessEntry,
@@ -33,7 +42,7 @@ interface TasklistViewProps {
 type ScopeFilter = 'all' | 'processes' | 'services' | 'flagged';
 type SortOption = 'flagged' | 'memory' | 'name' | 'pid';
 
-interface UnifiedRow {
+interface BaseRow {
   id: string;
   actionKey: string;
   kind: 'process' | 'service';
@@ -49,13 +58,279 @@ interface UnifiedRow {
   commandLine: string | null;
   hostedServices: string[];
   description: string | null;
-  finding: ScanFinding | null;
+  searchText: string;
   rawEntry: ProcessEntry | ServiceEntry;
 }
 
 const RISK_RANK: Record<RiskLevel, number> = { high: 3, medium: 2, low: 1 };
+const INITIAL_RENDER_LIMIT = 100;
+const RENDER_STEP = 100;
 
-export function TasklistView({
+interface TasklistRowProps {
+  row: BaseRow;
+  finding: ScanFinding | null;
+  actionState: RowActionState | undefined;
+  isExpanded: boolean;
+  isProtected: boolean;
+  searchEngine: SearchEngineId;
+  onToggleExpand: (id: string) => void;
+  onCopyText: (value: string, label: string) => void;
+  onToggleManualFlag: (entry: ProcessEntry | ServiceEntry) => void;
+  onOpenPath: (key: string, executablePath: string) => void;
+  onForceKill: (key: string, pid: number) => void;
+  onRequestConfirm: (request: ConfirmRequest) => void;
+}
+
+const TasklistRow = memo(function TasklistRow({
+  row,
+  finding,
+  actionState,
+  isExpanded,
+  isProtected,
+  searchEngine,
+  onToggleExpand,
+  onCopyText,
+  onToggleManualFlag,
+  onOpenPath,
+  onForceKill,
+  onRequestConfirm,
+}: TasklistRowProps) {
+  const handleToggleExpand = useCallback(() => {
+    onToggleExpand(row.id);
+  }, [onToggleExpand, row.id]);
+
+  const handleCopyPath = useCallback(() => {
+    if (row.executablePath) {
+      onCopyText(row.executablePath, 'Path copied');
+    }
+  }, [onCopyText, row.executablePath]);
+
+  const handleToggleFlag = useCallback(() => {
+    onToggleManualFlag(row.rawEntry);
+  }, [onToggleManualFlag, row.rawEntry]);
+
+  const handleOpenPath = useCallback(
+    (executablePath: string) => {
+      onOpenPath(row.actionKey, executablePath);
+    },
+    [onOpenPath, row.actionKey]
+  );
+
+  const handleForceKill = useCallback(
+    (pid: number) => {
+      onForceKill(row.actionKey, pid);
+    },
+    [onForceKill, row.actionKey]
+  );
+
+  return (
+    <Fragment>
+      <tr
+        data-testid="tasklist-row"
+        className="hover:bg-[#101013] transition-colors duration-150"
+      >
+        <td className="py-2.5 pl-3 pr-1 align-middle">
+          <button
+            type="button"
+            aria-expanded={isExpanded}
+            aria-label={`${isExpanded ? 'Collapse' : 'Expand'} details for ${row.name}`}
+            onClick={handleToggleExpand}
+            className="h-7 w-7 inline-flex items-center justify-center rounded text-[#85858f] hover:text-[#f3f4f6] hover:bg-[#1b1b20]"
+          >
+            {isExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </button>
+        </td>
+        <td className="py-2.5 px-2.5 max-w-[210px] align-middle">
+          <div className="font-medium text-[#f3f4f6] truncate" title={row.name}>
+            {row.name}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-[#85858f] mt-0.5">
+            {finding && (
+              <span
+                className={
+                  finding.source === 'manual'
+                    ? 'text-[#60a5fa] font-semibold'
+                    : finding.risk === 'high'
+                      ? 'text-red-400 font-semibold'
+                      : finding.risk === 'medium'
+                        ? 'text-amber-400 font-semibold'
+                        : 'text-[#60a5fa] font-semibold'
+                }
+              >
+                {finding.source === 'manual' ? 'Manual pick' : `AI · ${finding.risk}`}
+              </span>
+            )}
+            {row.displayName && (
+              <span className="truncate max-w-[155px]" title={row.displayName}>
+                {finding ? '· ' : ''}
+                {row.displayName}
+              </span>
+            )}
+            {row.hostedServices.length > 0 && (
+              <span
+                className="truncate max-w-[155px]"
+                title={row.hostedServices.join(', ')}
+              >
+                {finding || row.displayName ? '· ' : ''}
+                {row.hostedServices.length} hosted{' '}
+                {row.hostedServices.length === 1 ? 'service' : 'services'}
+              </span>
+            )}
+            {actionState?.terminated && (
+              <span className="text-emerald-400 font-medium">
+                {finding || row.displayName || row.hostedServices.length > 0 ? '· ' : ''}
+                Terminated
+              </span>
+            )}
+          </div>
+          {actionState?.message && !isExpanded && (
+            <div
+              className={`text-xs mt-0.5 truncate ${
+                actionState.tone === 'error'
+                  ? 'text-red-400'
+                  : actionState.tone === 'success'
+                    ? 'text-emerald-400'
+                    : 'text-[#93c5fd]'
+              }`}
+              title={actionState.message}
+            >
+              {actionState.message}
+            </div>
+          )}
+        </td>
+        <td className="py-2.5 px-2.5 text-xs text-[#a1a1aa] hidden sm:table-cell whitespace-nowrap align-middle">
+          <div>{row.kind === 'service' ? 'Service' : 'Process'}</div>
+          {row.status && row.kind === 'service' && (
+            <div className="text-[#85858f]">{row.status}</div>
+          )}
+        </td>
+        <td className="py-2.5 px-2.5 text-right font-mono text-xs tabular-nums text-[#a1a1aa] whitespace-nowrap align-middle">
+          {row.pid !== null ? row.pid : '—'}
+        </td>
+        <td
+          className="py-2.5 px-2.5 text-xs text-[#a1a1aa] hidden md:table-cell max-w-[100px] truncate align-middle"
+          title={row.user ?? undefined}
+        >
+          {row.user ?? '—'}
+        </td>
+        <td className="py-2.5 px-2.5 font-mono text-xs text-[#85858f] hidden xl:table-cell max-w-[240px] align-middle">
+          {row.executablePath ? (
+            <button
+              type="button"
+              onClick={handleCopyPath}
+              title={`${row.executablePath} (click to copy)`}
+              className="block w-full truncate text-left hover:text-[#f3f4f6] transition-colors"
+            >
+              {row.executablePath}
+            </button>
+          ) : (
+            <span className="text-[#63636b]">Unavailable</span>
+          )}
+        </td>
+        <td className="py-2.5 px-2.5 text-right font-mono text-xs tabular-nums text-[#a1a1aa] hidden lg:table-cell whitespace-nowrap align-middle">
+          {formatBytes(row.memoryBytes)}
+        </td>
+        <td className="py-2.5 pl-2 pr-4 align-middle">
+          <div className="flex justify-end">
+            <ActionButtons
+              name={row.name}
+              pid={row.pid}
+              executablePath={row.executablePath}
+              searchEngine={searchEngine}
+              isProtectedPid={isProtected}
+              actionState={actionState}
+              compact
+              requireConfirmation
+              onRequestConfirm={onRequestConfirm}
+              showFlagButton
+              isFlagged={Boolean(finding)}
+              flagSource={finding?.source}
+              onToggleFlag={handleToggleFlag}
+              onOpenPath={handleOpenPath}
+              onForceKill={handleForceKill}
+            />
+          </div>
+        </td>
+      </tr>
+
+      {isExpanded && (
+        <tr className="bg-[#070709]">
+          <td colSpan={8} className="px-4 sm:px-11 py-3.5 text-xs space-y-2">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-2">
+              <div>
+                <span className="text-[#85858f] block">Executable path</span>
+                <span className="font-mono text-[#e4e4e7] break-all">
+                  {row.executablePath ?? 'Unavailable without elevated access'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#85858f] block">Status / Start mode</span>
+                <span className="text-[#e4e4e7]">
+                  {row.status ?? '—'}
+                  {row.startMode ? ` · ${row.startMode}` : ''}
+                  {row.ppid !== null ? ` · Parent PID ${row.ppid}` : ''}
+                </span>
+              </div>
+              {row.commandLine && (
+                <div className="md:col-span-2">
+                  <span className="text-[#85858f] block">Command line</span>
+                  <code className="font-mono text-[#d4d4d8] break-all">
+                    {row.commandLine}
+                  </code>
+                </div>
+              )}
+              {row.hostedServices.length > 0 && (
+                <div className="md:col-span-2">
+                  <span className="text-[#85858f] block">Hosted services</span>
+                  <span className="font-mono text-[#d4d4d8] break-all">
+                    {row.hostedServices.join(', ')}
+                  </span>
+                </div>
+              )}
+              {row.description && (
+                <div className="md:col-span-2">
+                  <span className="text-[#85858f] block">Description</span>
+                  <span className="text-[#d4d4d8]">{row.description}</span>
+                </div>
+              )}
+              {finding && (
+                <div className="md:col-span-2">
+                  <span
+                    className={`block font-medium ${
+                      finding.source === 'manual' ? 'text-[#60a5fa]' : 'text-red-400'
+                    }`}
+                  >
+                    {finding.source === 'manual' ? 'Manual pick note' : 'Ollama flag reason'}
+                  </span>
+                  <span className="text-[#f3f4f6]">{finding.reason}</span>
+                </div>
+              )}
+            </div>
+            {actionState?.message && (
+              <p
+                className={
+                  actionState.tone === 'error'
+                    ? 'text-red-400'
+                    : actionState.tone === 'success'
+                      ? 'text-emerald-400'
+                      : 'text-[#93c5fd]'
+                }
+              >
+                {actionState.message}
+              </p>
+            )}
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+});
+
+export const TasklistView = memo(function TasklistView({
   snapshot,
   loading,
   error,
@@ -72,10 +347,15 @@ export function TasklistView({
   onOpenVirusTab,
 }: TasklistViewProps) {
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [scope, setScope] = useState<ScopeFilter>('all');
   const [sortBy, setSortBy] = useState<SortOption>('flagged');
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [scrollContained, setScrollContained] = useState(true);
+  const [renderLimit, setRenderLimit] = useState(INITIAL_RENDER_LIMIT);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const findingBySourceId = useMemo(() => {
     const map = new Map<string, ScanFinding>();
@@ -90,9 +370,9 @@ export function TasklistView({
     return map;
   }, [findings]);
 
-  const allRows = useMemo<UnifiedRow[]>(() => {
+  const baseRows = useMemo<BaseRow[]>(() => {
     if (!snapshot) return [];
-    const rows: UnifiedRow[] = [];
+    const rows: BaseRow[] = [];
     for (const p of snapshot.processes) {
       rows.push({
         id: p.id,
@@ -110,17 +390,27 @@ export function TasklistView({
         commandLine: p.commandLine,
         hostedServices: p.hostedServices,
         description: null,
-        finding: findingBySourceId.get(p.id) ?? null,
+        searchText: [
+          p.name,
+          String(p.pid),
+          p.user ?? '',
+          p.executablePath ?? '',
+          p.commandLine ?? '',
+          p.hostedServices.join(' '),
+        ]
+          .join('\u0000')
+          .toLowerCase(),
         rawEntry: p,
       });
     }
     for (const s of snapshot.services) {
+      const displayName = s.displayName !== s.name ? s.displayName : null;
       rows.push({
         id: s.id,
         actionKey: s.pid !== null ? `pid:${s.pid}` : s.id,
         kind: 'service',
         name: s.name,
-        displayName: s.displayName !== s.name ? s.displayName : null,
+        displayName,
         pid: s.pid,
         ppid: null,
         user: s.user,
@@ -131,47 +421,64 @@ export function TasklistView({
         commandLine: s.rawPathName,
         hostedServices: [],
         description: s.description,
-        finding: findingBySourceId.get(s.id) ?? null,
+        searchText: [
+          s.name,
+          displayName ?? '',
+          s.pid !== null ? String(s.pid) : '',
+          s.user ?? '',
+          s.executablePath ?? '',
+          s.rawPathName ?? '',
+        ]
+          .join('\u0000')
+          .toLowerCase(),
         rawEntry: s,
       });
     }
     return rows;
-  }, [snapshot, findingBySourceId]);
+  }, [snapshot]);
+
+  useEffect(() => {
+    const activeIds = new Set(baseRows.map((r) => r.id));
+    setExpandedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (activeIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [baseRows]);
 
   const counts = useMemo(() => {
     let processes = 0;
     let services = 0;
     let flagged = 0;
-    for (const r of allRows) {
+    for (const r of baseRows) {
       if (r.kind === 'process') processes++;
       else services++;
-      if (r.finding) flagged++;
+      if (findingBySourceId.has(r.id)) flagged++;
     }
-    return { all: allRows.length, processes, services, flagged };
-  }, [allRows]);
+    return { all: baseRows.length, processes, services, flagged };
+  }, [baseRows, findingBySourceId]);
 
   const filteredRows = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = allRows.filter((row) => {
+    const q = deferredQuery.trim().toLowerCase();
+    const list = baseRows.filter((row) => {
       if (scope === 'processes' && row.kind !== 'process') return false;
       if (scope === 'services' && row.kind !== 'service') return false;
-      if (scope === 'flagged' && !row.finding) return false;
+      if (scope === 'flagged' && !findingBySourceId.has(row.id)) return false;
       if (!q) return true;
-      return (
-        row.name.toLowerCase().includes(q) ||
-        (row.displayName?.toLowerCase().includes(q) ?? false) ||
-        (row.pid !== null && String(row.pid).includes(q)) ||
-        (row.user?.toLowerCase().includes(q) ?? false) ||
-        (row.executablePath?.toLowerCase().includes(q) ?? false) ||
-        (row.commandLine?.toLowerCase().includes(q) ?? false) ||
-        row.hostedServices.some((hs) => hs.toLowerCase().includes(q))
-      );
+      return row.searchText.includes(q);
     });
 
     return list.sort((a, b) => {
       if (sortBy === 'flagged') {
-        const ra = a.finding ? RISK_RANK[a.finding.risk] : 0;
-        const rb = b.finding ? RISK_RANK[b.finding.risk] : 0;
+        const fa = findingBySourceId.get(a.id);
+        const fb = findingBySourceId.get(b.id);
+        const ra = fa ? RISK_RANK[fa.risk] : 0;
+        const rb = fb ? RISK_RANK[fb.risk] : 0;
         if (ra !== rb) return rb - ra;
         return (b.memoryBytes ?? -1) - (a.memoryBytes ?? -1);
       }
@@ -183,22 +490,59 @@ export function TasklistView({
       }
       return a.name.localeCompare(b.name);
     });
-  }, [allRows, query, scope, sortBy]);
+  }, [baseRows, findingBySourceId, deferredQuery, scope, sortBy]);
 
-  const visibleRows = filteredRows;
+  useEffect(() => {
+    setRenderLimit(INITIAL_RENDER_LIMIT);
+  }, [deferredQuery, scope, sortBy, snapshot?.capturedAt]);
+
+  const hasMoreRows = filteredRows.length > renderLimit;
+  const remainingCount = Math.max(0, filteredRows.length - renderLimit);
+
+  useEffect(() => {
+    if (!hasMoreRows || typeof IntersectionObserver === 'undefined') return;
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setRenderLimit((prev) => Math.min(filteredRows.length, prev + RENDER_STEP));
+        }
+      },
+      {
+        root: scrollContained ? scrollContainerRef.current : null,
+        rootMargin: '200px',
+      }
+    );
+    observer.observe(sentinel);
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasMoreRows, scrollContained, filteredRows.length]);
+
+  const renderedRows = useMemo(
+    () => (hasMoreRows ? filteredRows.slice(0, renderLimit) : filteredRows),
+    [filteredRows, hasMoreRows, renderLimit]
+  );
+
   const manualCount = useMemo(
     () => findings.filter((f) => f.source === 'manual').length,
     [findings]
   );
 
-  const toggleExpanded = (id: string) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
+  const toggleExpanded = useCallback((id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
-  const clearFilters = () => {
+  const clearFilters = useCallback(() => {
     setQuery('');
     setScope('all');
-  };
+  }, []);
 
   return (
     <div className="space-y-5">
@@ -212,11 +556,11 @@ export function TasklistView({
               <>
                 Showing{' '}
                 <span data-testid="tasklist-shown-count" className="font-mono tabular-nums text-[#e4e4e7]">
-                  {visibleRows.length}
+                  {filteredRows.length}
                 </span>{' '}
                 of{' '}
                 <span className="font-mono tabular-nums text-[#e4e4e7]">
-                  {allRows.length}
+                  {baseRows.length}
                 </span>{' '}
                 entries ({snapshot.processes.length} processes · {snapshot.services.length}{' '}
                 services) · Handpick anything the AI missed; every action asks for confirmation.
@@ -357,8 +701,9 @@ export function TasklistView({
         </div>
       )}
 
-      {/* Main scrollable data table displaying every matching row with sticky header */}
+      {/* Main scrollable data table with incremental rendering for large Windows tasklists */}
       <div
+        ref={scrollContainerRef}
         className={`rounded-xl border border-[#222225] bg-[#0a0a0b] overflow-x-auto ${
           scrollContained ? 'max-h-[68vh] overflow-y-auto' : ''
         }`}
@@ -393,7 +738,7 @@ export function TasklistView({
             </tr>
           </thead>
           <tbody className="divide-y divide-[#1a1a1e] text-sm">
-            {loading && allRows.length === 0 ? (
+            {loading && baseRows.length === 0 ? (
               Array.from({ length: 10 }).map((_, idx) => (
                 <tr key={idx}>
                   <td className="py-3.5 pl-3 pr-1" />
@@ -420,11 +765,11 @@ export function TasklistView({
                   </td>
                 </tr>
               ))
-            ) : visibleRows.length === 0 ? (
+            ) : filteredRows.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-12 px-6 text-center">
                   <p className="text-sm text-[#a1a1aa]">
-                    {allRows.length === 0
+                    {baseRows.length === 0
                       ? 'No processes or services were returned by the host.'
                       : scope === 'services' && counts.services === 0
                         ? 'No standalone services were reported on this host. Full Windows services appear when running locally on Windows.'
@@ -444,227 +789,55 @@ export function TasklistView({
                 </td>
               </tr>
             ) : (
-              visibleRows.map((row) => {
-                const isExpanded = Boolean(expandedIds[row.id]);
-                const actionState = actionStates[row.actionKey];
-                return (
-                  <Fragment key={row.id}>
-                    <tr
-                      data-testid="tasklist-row"
-                      className="hover:bg-[#101013] transition-colors duration-150"
-                    >
-                      <td className="py-2.5 pl-3 pr-1 align-middle">
+              <>
+                {renderedRows.map((row) => (
+                  <TasklistRow
+                    key={row.id}
+                    row={row}
+                    finding={findingBySourceId.get(row.id) ?? null}
+                    actionState={actionStates[row.actionKey]}
+                    isExpanded={expandedIds.has(row.id)}
+                    isProtected={isProtectedPid(row.pid)}
+                    searchEngine={searchEngine}
+                    onToggleExpand={toggleExpanded}
+                    onCopyText={onCopyText}
+                    onToggleManualFlag={onToggleManualFlag}
+                    onOpenPath={onOpenPath}
+                    onForceKill={onForceKill}
+                    onRequestConfirm={onRequestConfirm}
+                  />
+                ))}
+                {hasMoreRows && (
+                  <tr>
+                    <td colSpan={8} className="py-4 px-4 text-center bg-[#08080a]">
+                      <div ref={sentinelRef} className="flex flex-wrap items-center justify-center gap-3 text-xs text-[#a1a1aa]">
+                        <span>
+                          Rendered{' '}
+                          <span className="font-mono tabular-nums text-[#e4e4e7]">
+                            {renderedRows.length}
+                          </span>{' '}
+                          of{' '}
+                          <span className="font-mono tabular-nums text-[#e4e4e7]">
+                            {filteredRows.length}
+                          </span>{' '}
+                          matching entries. Scroll to load more or
+                        </span>
                         <button
                           type="button"
-                          aria-expanded={isExpanded}
-                          aria-label={`${isExpanded ? 'Collapse' : 'Expand'} details for ${row.name}`}
-                          onClick={() => toggleExpanded(row.id)}
-                          className="h-7 w-7 inline-flex items-center justify-center rounded text-[#85858f] hover:text-[#f3f4f6] hover:bg-[#1b1b20]"
+                          onClick={() => setRenderLimit(filteredRows.length)}
+                          className="h-8 px-3 rounded-md border border-[#2c2c30] bg-[#141416] text-xs font-medium text-[#e4e4e7] hover:border-[#3b82f6] hover:text-white transition-colors"
                         >
-                          {isExpanded ? (
-                            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
+                          Show all remaining ({remainingCount})
                         </button>
-                      </td>
-                      <td className="py-2.5 px-2.5 max-w-[210px] align-middle">
-                        <div className="font-medium text-[#f3f4f6] truncate" title={row.name}>
-                          {row.name}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-[#85858f] mt-0.5">
-                          {row.finding && (
-                            <span
-                              className={
-                                row.finding.source === 'manual'
-                                  ? 'text-[#60a5fa] font-semibold'
-                                  : row.finding.risk === 'high'
-                                    ? 'text-red-400 font-semibold'
-                                    : row.finding.risk === 'medium'
-                                      ? 'text-amber-400 font-semibold'
-                                      : 'text-[#60a5fa] font-semibold'
-                              }
-                            >
-                              {row.finding.source === 'manual'
-                                ? 'Manual pick'
-                                : `AI · ${row.finding.risk}`}
-                            </span>
-                          )}
-                          {row.displayName && (
-                            <span className="truncate max-w-[155px]" title={row.displayName}>
-                              {row.finding ? '· ' : ''}
-                              {row.displayName}
-                            </span>
-                          )}
-                          {row.hostedServices.length > 0 && (
-                            <span
-                              className="truncate max-w-[155px]"
-                              title={row.hostedServices.join(', ')}
-                            >
-                              {row.finding || row.displayName ? '· ' : ''}
-                              {row.hostedServices.length} hosted{' '}
-                              {row.hostedServices.length === 1 ? 'service' : 'services'}
-                            </span>
-                          )}
-                          {actionState?.terminated && (
-                            <span className="text-emerald-400 font-medium">
-                              {row.finding || row.displayName || row.hostedServices.length > 0
-                                ? '· '
-                                : ''}
-                              Terminated
-                            </span>
-                          )}
-                        </div>
-                        {actionState?.message && !isExpanded && (
-                          <div
-                            className={`text-xs mt-0.5 truncate ${
-                              actionState.tone === 'error'
-                                ? 'text-red-400'
-                                : actionState.tone === 'success'
-                                  ? 'text-emerald-400'
-                                  : 'text-[#93c5fd]'
-                            }`}
-                            title={actionState.message}
-                          >
-                            {actionState.message}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2.5 text-xs text-[#a1a1aa] hidden sm:table-cell whitespace-nowrap align-middle">
-                        <div>{row.kind === 'service' ? 'Service' : 'Process'}</div>
-                        {row.status && row.kind === 'service' && (
-                          <div className="text-[#85858f]">{row.status}</div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2.5 text-right font-mono text-xs tabular-nums text-[#a1a1aa] whitespace-nowrap align-middle">
-                        {row.pid !== null ? row.pid : '—'}
-                      </td>
-                      <td
-                        className="py-2.5 px-2.5 text-xs text-[#a1a1aa] hidden md:table-cell max-w-[100px] truncate align-middle"
-                        title={row.user ?? undefined}
-                      >
-                        {row.user ?? '—'}
-                      </td>
-                      <td className="py-2.5 px-2.5 font-mono text-xs text-[#85858f] hidden xl:table-cell max-w-[240px] align-middle">
-                        {row.executablePath ? (
-                          <button
-                            type="button"
-                            onClick={() => onCopyText(row.executablePath!, 'Path copied')}
-                            title={`${row.executablePath} (click to copy)`}
-                            className="block w-full truncate text-left hover:text-[#f3f4f6] transition-colors"
-                          >
-                            {row.executablePath}
-                          </button>
-                        ) : (
-                          <span className="text-[#63636b]">Unavailable</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2.5 text-right font-mono text-xs tabular-nums text-[#a1a1aa] hidden lg:table-cell whitespace-nowrap align-middle">
-                        {formatBytes(row.memoryBytes)}
-                      </td>
-                      <td className="py-2.5 pl-2 pr-4 align-middle">
-                        <div className="flex justify-end">
-                          <ActionButtons
-                            name={row.name}
-                            pid={row.pid}
-                            executablePath={row.executablePath}
-                            searchEngine={searchEngine}
-                            isProtectedPid={isProtectedPid(row.pid)}
-                            actionState={actionState}
-                            compact
-                            requireConfirmation
-                            onRequestConfirm={onRequestConfirm}
-                            showFlagButton
-                            isFlagged={Boolean(row.finding)}
-                            flagSource={row.finding?.source}
-                            onToggleFlag={() => onToggleManualFlag(row.rawEntry)}
-                            onOpenPath={(p) => onOpenPath(row.actionKey, p)}
-                            onForceKill={(pid) => onForceKill(row.actionKey, pid)}
-                          />
-                        </div>
-                      </td>
-                    </tr>
-
-                    {isExpanded && (
-                      <tr className="bg-[#070709]">
-                        <td colSpan={8} className="px-4 sm:px-11 py-3.5 text-xs space-y-2">
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-2">
-                            <div>
-                              <span className="text-[#85858f] block">Executable path</span>
-                              <span className="font-mono text-[#e4e4e7] break-all">
-                                {row.executablePath ?? 'Unavailable without elevated access'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#85858f] block">Status / Start mode</span>
-                              <span className="text-[#e4e4e7]">
-                                {row.status ?? '—'}
-                                {row.startMode ? ` · ${row.startMode}` : ''}
-                                {row.ppid !== null ? ` · Parent PID ${row.ppid}` : ''}
-                              </span>
-                            </div>
-                            {row.commandLine && (
-                              <div className="md:col-span-2">
-                                <span className="text-[#85858f] block">Command line</span>
-                                <code className="font-mono text-[#d4d4d8] break-all">
-                                  {row.commandLine}
-                                </code>
-                              </div>
-                            )}
-                            {row.hostedServices.length > 0 && (
-                              <div className="md:col-span-2">
-                                <span className="text-[#85858f] block">Hosted services</span>
-                                <span className="font-mono text-[#d4d4d8] break-all">
-                                  {row.hostedServices.join(', ')}
-                                </span>
-                              </div>
-                            )}
-                            {row.description && (
-                              <div className="md:col-span-2">
-                                <span className="text-[#85858f] block">Description</span>
-                                <span className="text-[#d4d4d8]">{row.description}</span>
-                              </div>
-                            )}
-                            {row.finding && (
-                              <div className="md:col-span-2">
-                                <span
-                                  className={`block font-medium ${
-                                    row.finding.source === 'manual'
-                                      ? 'text-[#60a5fa]'
-                                      : 'text-red-400'
-                                  }`}
-                                >
-                                  {row.finding.source === 'manual'
-                                    ? 'Manual pick note'
-                                    : 'Ollama flag reason'}
-                                </span>
-                                <span className="text-[#f3f4f6]">{row.finding.reason}</span>
-                              </div>
-                            )}
-                          </div>
-                          {actionState?.message && (
-                            <p
-                              className={
-                                actionState.tone === 'error'
-                                  ? 'text-red-400'
-                                  : actionState.tone === 'success'
-                                    ? 'text-emerald-400'
-                                    : 'text-[#93c5fd]'
-                              }
-                            >
-                              {actionState.message}
-                            </p>
-                          )}
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                );
-              })
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </>
             )}
           </tbody>
         </table>
       </div>
     </div>
   );
-}
+});

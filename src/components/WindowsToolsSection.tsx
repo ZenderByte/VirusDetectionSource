@@ -1,5 +1,5 @@
 import { Check, Copy, HardDrive, Loader2, Shield, Terminal } from 'lucide-react';
-import { useState } from 'react';
+import { useCopiedState } from '../hooks/useCopiedState';
 import type { HostPlatform } from '../shared/types';
 import { SECURITY_TOOLS } from '../shared/windowsTools';
 import type { WindowsToolId } from '../shared/windowsTools';
@@ -35,15 +35,12 @@ export function WindowsToolsSection({
   onLaunchTool,
   onCopyText,
 }: WindowsToolsSectionProps) {
-  const [copiedId, setCopiedId] = useState<WindowsToolId | null>(null);
+  const { copiedKey: copiedId, markCopied } = useCopiedState<WindowsToolId>();
   const isWindows = platform === 'win32';
 
   const handleCopy = (id: WindowsToolId, command: string, label: string) => {
     onCopyText(command, `Copied ${label} command`);
-    setCopiedId(id);
-    window.setTimeout(() => {
-      setCopiedId((prev) => (prev === id ? null : prev));
-    }, 1500);
+    markCopied(id);
   };
 
   return (

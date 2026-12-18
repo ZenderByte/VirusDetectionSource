@@ -1,18 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   buildOllamaMessages,
   buildSearchUrl,
   chunkArray,
+  chunkCandidatesByBudget,
   createManualFinding,
   DEFAULT_SETTINGS,
   formatBytes,
   getDirectoryFromPath,
   mergeFindings,
+  modelMatchesInstalled,
   parseOllamaScanResponse,
   prepareScanCandidates,
   validateSettings,
 } from './ollamaUtils.ts';
+import {
+  computeNumCtx,
+  fetchOllamaModels,
+  OllamaProxyError,
+  runOllamaScanBatch,
+} from '../../server/ollamaProxy.ts';
+import {
+  buildPowerShellToolInnerScript,
+  buildWindowsShellStartScript,
+  encodePowerShellScript,
+  getWindowsPowerShellPath,
+} from '../../server/systemService.ts';
 import {
   CLEANUP_TOOLS,
   isValidWindowsToolId,
@@ -381,4 +397,353 @@ test('createManualFinding produces grounded manual finding preserving real path 
   assert.equal(finding.pid, 77);
   assert.equal(finding.executablePath, 'C:\\Temp\\mystery.exe');
   assert.equal(finding.matchedInSnapshot, true);
+});
+
+test('modelMatchesInstalled and chunkCandidatesByBudget handle tags and character budgets', () => {
+  assert.equal(modelMatchesInstalled('llama3.2', 'llama3.2:latest'), true);
+  assert.equal(modelMatchesInstalled('LLAMA3.2:latest', 'llama3.2'), true);
+  assert.equal(modelMatchesInstalled('qwen2.5:7b', 'qwen2.5:7b'), true);
+  assert.equal(modelMatchesInstalled('qwen2.5:7b', 'qwen2.5:14b'), false);
+  assert.equal(modelMatchesInstalled('qwen2.5', 'qwen2.5:7b'), false);
+  assert.equal(modelMatchesInstalled('', 'llama3.2:latest'), false);
+
+  const manyProcs: ProcessEntry[] = Array.from({ length: 12 }, (_, idx) => ({
+    kind: 'process',
+    id: `proc-${100 + idx}`,
+    pid: 100 + idx,
+    ppid: 1,
+    name: `worker-${idx}.exe`,
+    user: 'Alex',
+    status: 'Running',
+    memoryBytes: 1024 * (idx + 1),
+    executablePath: `C:\\Program Files\\VeryLongApplicationFolderName\\Subfolder\\worker-${idx}.exe`,
+    commandLine: `worker-${idx}.exe --config ${'x'.repeat(200)}`,
+    hostedServices: [],
+  }));
+  const candidates = prepareScanCandidates(manyProcs, [], true);
+  const byCount = chunkCandidatesByBudget(candidates, 5, 50_000);
+  assert.deepEqual(
+    byCount.map((b) => b.length),
+    [5, 5, 2]
+  );
+
+  const byChars = chunkCandidatesByBudget(candidates, 50, 1_100);
+  assert.ok(byChars.length >= 3, `expected >= 3 budget batches, got ${byChars.length}`);
+  assert.equal(
+    byChars.reduce((sum, b) => sum + b.length, 0),
+    candidates.length
+  );
+});
+
+test('parseOllamaScanResponse handles string arrays, trailing commas, unclosed think, alternate keys, pids array, and hallucinated PIDs', () => {
+  const processes: ProcessEntry[] = [
+    {
+      kind: 'process',
+      id: 'proc-201',
+      pid: 201,
+      ppid: 1,
+      name: 'helper.exe',
+      user: 'Alex',
+      status: 'Running',
+      memoryBytes: 1024,
+      executablePath: 'C:\\Temp\\helper.exe',
+      commandLine: 'helper.exe --a',
+      hostedServices: [],
+    },
+    {
+      kind: 'process',
+      id: 'proc-202',
+      pid: 202,
+      ppid: 1,
+      name: 'helper.exe',
+      user: 'Alex',
+      status: 'Running',
+      memoryBytes: 2048,
+      executablePath: 'C:\\Temp\\helper.exe',
+      commandLine: 'helper.exe --b',
+      hostedServices: [],
+    },
+  ];
+  const candidates = prepareScanCandidates(processes, [], true);
+
+  // Plain string array wrapped in alternate key with trailing comma
+  const strArr = parseOllamaScanResponse('{"flagged": ["helper.exe",],}', candidates, processes, []);
+  assert.equal(strArr.parsedOk, true);
+  assert.equal(strArr.findings.length, 2);
+
+  // Unclosed <think> tag followed by JSON block
+  const unclosedThink = parseOllamaScanResponse(
+    '<think>Still thinking about helper.exe...\n```json\n{"suspicious":[{"ref":"P1","name":"helper.exe","pids":[202],"level":"severe","description":"Runs from Temp."}]}\n```',
+    candidates,
+    processes,
+    []
+  );
+  assert.equal(unclosedThink.parsedOk, true);
+  assert.equal(unclosedThink.findings.length, 1);
+  assert.equal(unclosedThink.findings[0].pid, 202);
+  assert.equal(unclosedThink.findings[0].risk, 'high');
+  assert.equal(unclosedThink.findings[0].reason, 'Runs from Temp.');
+
+  // Hallucinated PID on multi-PID candidate should NOT drop all real PIDs
+  const badPid = parseOllamaScanResponse(
+    '{"results":[{"ref":"P1","name":"helper.exe","pid":99999,"reason":"Odd path."}]}',
+    candidates,
+    processes,
+    []
+  );
+  assert.equal(badPid.parsedOk, true);
+  assert.deepEqual(
+    badPid.findings.map((f) => f.pid).sort((a, b) => (a ?? 0) - (b ?? 0)),
+    [201, 202]
+  );
+
+  // Empty object and summary-only object count as clean parsed results
+  assert.equal(parseOllamaScanResponse('{}', candidates, processes, []).parsedOk, true);
+  const summaryOnly = parseOllamaScanResponse(
+    '{"summary":"Everything looks normal."}',
+    candidates,
+    processes,
+    []
+  );
+  assert.equal(summaryOnly.parsedOk, true);
+  assert.equal(summaryOnly.findings.length, 0);
+  assert.equal(summaryOnly.summary, 'Everything looks normal.');
+});
+
+test('extractExecutableFromPathName resolves custom non-C SystemRoot paths', () => {
+  assert.equal(
+    extractExecutableFromPathName('%SystemRoot%\\System32\\svchost.exe -k netsvcs', 'D:\\Windows'),
+    'D:\\Windows\\System32\\svchost.exe'
+  );
+  assert.equal(
+    extractExecutableFromPathName('\\SystemRoot\\System32\\drivers\\x.sys', 'E:\\Win'),
+    'E:\\Win\\System32\\drivers\\x.sys'
+  );
+});
+
+test('Windows launcher scripts enforce visible ProcessStartInfo, runas toggle, single-quote escaping, and UTF-16LE encoding', () => {
+  assert.equal(
+    getWindowsPowerShellPath('D:\\Windows'),
+    'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+  );
+
+  const elevated = buildWindowsShellStartScript({
+    filePath: "C:\\Users\\O'Brien\\tool.exe",
+    argumentsStr: '-NoExit -Command "Write-Host hi"',
+    elevate: true,
+  });
+  assert.match(elevated, /\$psi\.UseShellExecute = \$true/);
+  assert.match(elevated, /\$psi\.WindowStyle = \[System\.Diagnostics\.ProcessWindowStyle\]::Normal/);
+  assert.match(elevated, /\$psi\.Verb = 'runas'/);
+  assert.match(elevated, /O''Brien/);
+
+  const standard = buildWindowsShellStartScript({
+    filePath: 'C:\\Windows\\explorer.exe',
+    argumentsStr: '"C:\\Windows\\Temp"',
+    elevate: false,
+  });
+  assert.doesNotMatch(standard, /\$psi\.Verb/);
+
+  const inner = buildPowerShellToolInnerScript('ZENDERBYTE - sfc /scannow', 'sfc /scannow');
+  assert.match(inner, /RawUI\.WindowTitle = 'ZENDERBYTE - sfc \/scannow'/);
+  assert.match(inner, /sfc \/scannow/);
+  const encoded = encodePowerShellScript(inner);
+  assert.equal(Buffer.from(encoded, 'base64').toString('utf16le'), inner);
+});
+
+test('computeNumCtx scales with prompt size and stays within bounded 1024-token multiples', () => {
+  const small = computeNumCtx(1_000);
+  const medium = computeNumCtx(14_000);
+  const huge = computeNumCtx(200_000);
+  assert.equal(small % 1024, 0);
+  assert.equal(medium % 1024, 0);
+  assert.ok(small >= 4096);
+  assert.ok(medium >= 7168 && medium <= 12288, `unexpected medium num_ctx ${medium}`);
+  assert.equal(huge, 32768);
+});
+
+test('ollamaProxy streams NDJSON, retries format/thinking/generate fallbacks, surfaces mid-stream errors, and honors abort', async () => {
+  const recordedBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let mode = 'stream';
+  let slowStreamClosed = false;
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const parsedBody = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      recordedBodies.push({ url: req.url ?? '', body: parsedBody });
+
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            models: [
+              { name: 'qwen2.5:7b', size: 4_500_000_000, details: { parameter_size: '7B' } },
+              { name: 'llama3.2:latest', size: 2_000_000_000 },
+            ],
+          })
+        );
+        return;
+      }
+
+      if (mode === 'stream' && req.url === '/api/chat') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(JSON.stringify({ message: { content: '{"suspicious":[' }, done: false }) + '\n');
+        res.write(
+          JSON.stringify({
+            message: { content: '],"summary":"ok"}' },
+            done: true,
+            total_duration: 250_000_000,
+          }) + '\n'
+        );
+        res.end();
+        return;
+      }
+
+      if (mode === 'format_retry' && req.url === '/api/chat') {
+        if (parsedBody.format === 'json') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unsupported format option' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.end(JSON.stringify({ message: { content: '{"suspicious":[]}' }, done: true }) + '\n');
+        return;
+      }
+
+      if (mode === 'thinking_retry' && req.url === '/api/chat') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        if (parsedBody.think === false) {
+          res.end(
+            JSON.stringify({ message: { content: '{"suspicious":[],"summary":"fast"}' }, done: true }) +
+              '\n'
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            message: { content: '', thinking: 'Reasoning tokens...' },
+            done: true,
+          }) + '\n'
+        );
+        return;
+      }
+
+      if (mode === 'generate_fallback') {
+        if (req.url === '/api/chat') {
+          res.writeHead(405, { 'Content-Type': 'text/plain' });
+          res.end('method not allowed');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.end(JSON.stringify({ response: '{"suspicious":[]}', done: true }) + '\n');
+        return;
+      }
+
+      if (mode === 'midstream_error') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(JSON.stringify({ message: { content: '{"sus' }, done: false }) + '\n');
+        res.end(JSON.stringify({ error: 'model requires more system memory (8.0 GiB)' }) + '\n');
+        return;
+      }
+
+      if (mode === 'not_found') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'model "missing:latest" not found' }));
+        return;
+      }
+
+      if (mode === 'abort') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(JSON.stringify({ message: { content: '{' }, done: false }) + '\n');
+        req.on('close', () => {
+          slowStreamClosed = true;
+        });
+        return;
+      }
+
+      res.writeHead(500);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const prevAllowedPorts = process.env.OLLAMA_ALLOWED_PORTS;
+  process.env.OLLAMA_ALLOWED_PORTS = String(port);
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const messages = [
+    { role: 'system' as const, content: 'Inspect entries.' },
+    { role: 'user' as const, content: 'ref=P1 | kind=process | name="demo.exe"' },
+  ];
+
+  try {
+    // 1. Model list
+    const tags = await fetchOllamaModels(baseUrl);
+    assert.deepEqual(
+      tags.models.map((m) => m.name),
+      ['llama3.2:latest', 'qwen2.5:7b']
+    );
+
+    // 2. Streaming NDJSON + num_ctx / num_predict
+    mode = 'stream';
+    const streamed = await runOllamaScanBatch({ baseUrl, model: 'llama3.2', messages });
+    assert.equal(streamed.rawContent, '{"suspicious":[],"summary":"ok"}');
+    assert.equal(streamed.durationMs, 250);
+    const lastChat = recordedBodies[recordedBodies.length - 1];
+    assert.equal(lastChat.body.stream, true);
+    const opts = lastChat.body.options as { num_ctx?: number; num_predict?: number };
+    assert.ok((opts.num_ctx ?? 0) >= 4096);
+    assert.equal(opts.num_predict, 2048);
+
+    // 3. format: "json" 400 retry
+    mode = 'format_retry';
+    const retried = await runOllamaScanBatch({ baseUrl, model: 'llama3.2', messages });
+    assert.equal(retried.rawContent, '{"suspicious":[]}');
+
+    // 4. Empty content + thinking retry with think: false
+    mode = 'thinking_retry';
+    const thought = await runOllamaScanBatch({ baseUrl, model: 'qwen3:8b', messages });
+    assert.equal(thought.rawContent, '{"suspicious":[],"summary":"fast"}');
+
+    // 5. /api/chat 405 -> /api/generate fallback
+    mode = 'generate_fallback';
+    const generated = await runOllamaScanBatch({ baseUrl, model: 'llama3.2', messages });
+    assert.equal(generated.rawContent, '{"suspicious":[]}');
+
+    // 6. Mid-stream error chunk
+    mode = 'midstream_error';
+    await assert.rejects(
+      () => runOllamaScanBatch({ baseUrl, model: 'llama3.2', messages }),
+      (err: unknown) =>
+        err instanceof OllamaProxyError &&
+        err.statusCode === 502 &&
+        /more system memory/i.test(err.message)
+    );
+
+    // 7. Model 404
+    mode = 'not_found';
+    await assert.rejects(
+      () => runOllamaScanBatch({ baseUrl, model: 'missing:latest', messages }),
+      (err: unknown) => err instanceof OllamaProxyError && err.statusCode === 404
+    );
+
+    // 8. Client abort cancellation
+    mode = 'abort';
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 40);
+    await assert.rejects(
+      () => runOllamaScanBatch({ baseUrl, model: 'llama3.2', messages, signal: ac.signal }),
+      (err: unknown) => err instanceof OllamaProxyError && err.statusCode === 499
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(slowStreamClosed, true);
+  } finally {
+    if (prevAllowedPorts === undefined) delete process.env.OLLAMA_ALLOWED_PORTS;
+    else process.env.OLLAMA_ALLOWED_PORTS = prevAllowedPorts;
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

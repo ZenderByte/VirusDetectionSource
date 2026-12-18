@@ -11,9 +11,11 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { useMemo } from 'react';
 import { formatBytes } from '../shared/ollamaUtils';
 import type {
   AppSettings,
+  OllamaModelInfo,
   ProcessEntry,
   ScanFinding,
   SystemSnapshot,
@@ -45,6 +47,7 @@ interface ScannerViewProps {
   scanProgress: ScanProgress | null;
   scanError: string | null;
   scanWarnings: string[];
+  suggestedModels?: OllamaModelInfo[];
   hasCompletedScan: boolean;
   lastScanAt: string | null;
   lastScanCheckedCount: number;
@@ -57,6 +60,7 @@ interface ScannerViewProps {
   onDismissElevationNotice: () => void;
   onRefreshSnapshot: () => void;
   onStartScan: () => void;
+  onSelectModelAndRetry?: (modelName: string) => void;
   onStopScan: () => void;
   onOpenSettings: () => void;
   onOpenTasklist: () => void;
@@ -85,6 +89,7 @@ export function ScannerView({
   scanProgress,
   scanError,
   scanWarnings,
+  suggestedModels,
   hasCompletedScan,
   lastScanAt,
   lastScanCheckedCount,
@@ -97,6 +102,7 @@ export function ScannerView({
   onDismissElevationNotice,
   onRefreshSnapshot,
   onStartScan,
+  onSelectModelAndRetry,
   onStopScan,
   onOpenSettings,
   onOpenTasklist,
@@ -113,6 +119,15 @@ export function ScannerView({
   const runningServiceCount =
     snapshot?.services.filter((s) => s.status.toLowerCase() === 'running').length ?? 0;
   const previewProcesses = snapshot?.processes.slice(0, 8) ?? [];
+  const findingBySourceId = useMemo(() => {
+    const map = new Map<string, ScanFinding>();
+    for (const f of findings) {
+      if (f.sourceId && !map.has(f.sourceId)) {
+        map.set(f.sourceId, f);
+      }
+    }
+    return map;
+  }, [findings]);
 
   const compactHero = isScanning || hasCompletedScan || findings.length > 0 || Boolean(scanError);
   const progressPct =
@@ -427,6 +442,25 @@ export function ScannerView({
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-[#f3f4f6]">Ollama scan failed</h2>
               <p className="text-sm text-[#d4d4d8] mt-1 leading-relaxed">{scanError}</p>
+              {suggestedModels && suggestedModels.length > 0 && onSelectModelAndRetry && (
+                <div className="mt-3 space-y-1.5" data-testid="suggested-models">
+                  <p className="text-xs text-[#a1a1aa]">
+                    Installed models detected on this Ollama server:
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {suggestedModels.map((m) => (
+                      <button
+                        key={m.name}
+                        type="button"
+                        onClick={() => onSelectModelAndRetry(m.name)}
+                        className="h-8 px-2.5 rounded-md border border-[#2c2c30] bg-[#141416] font-mono text-xs text-[#e4e4e7] hover:border-[#3b82f6] hover:text-white transition-colors"
+                      >
+                        Use {m.name} &amp; retry
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -610,6 +644,7 @@ export function ScannerView({
                   : previewProcesses.map((proc) => {
                       const rowKey = `pid:${proc.pid}`;
                       const actionState = actionStates[rowKey];
+                      const matchedFinding = findingBySourceId.get(proc.id);
                       return (
                         <tr
                           key={proc.id}
@@ -665,8 +700,8 @@ export function ScannerView({
                                 requireConfirmation
                                 onRequestConfirm={onRequestConfirm}
                                 showFlagButton
-                                isFlagged={findings.some((f) => f.sourceId === proc.id)}
-                                flagSource={findings.find((f) => f.sourceId === proc.id)?.source}
+                                isFlagged={Boolean(matchedFinding)}
+                                flagSource={matchedFinding?.source}
                                 onToggleFlag={() => onToggleManualFlag(proc)}
                                 onOpenPath={(p) => onOpenPath(rowKey, p)}
                                 onForceKill={(pid) => onForceKill(rowKey, pid)}

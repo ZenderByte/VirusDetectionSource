@@ -1,4 +1,5 @@
 import { Check, Flag, FolderOpen, Loader2, OctagonX, Search } from 'lucide-react';
+import { memo } from 'react';
 import { buildSearchUrl, SEARCH_ENGINES } from '../shared/ollamaUtils';
 import type { FindingSource, SearchEngineId } from '../shared/types';
 import type { ConfirmRequest } from './ConfirmDialog';
@@ -30,7 +31,7 @@ interface ActionButtonsProps {
   onForceKill: (pid: number) => void;
 }
 
-export function ActionButtons({
+export const ActionButtons = memo(function ActionButtons({
   name,
   pid,
   executablePath,
@@ -69,10 +70,10 @@ export function ActionButtons({
     ? 'Terminated'
     : isKilling
       ? 'Killing…'
-      : isProtectedPid
-        ? 'Protected'
-        : !hasActivePid
-          ? 'Not running'
+      : !hasActivePid
+        ? 'Not running'
+        : isProtectedPid
+          ? 'Protected'
           : 'Force kill';
 
   const openLabel = isOpening
@@ -266,10 +267,10 @@ export function ActionButtons({
             ? useConfirm
               ? `Forcefully taskkill PID ${pid} (asks for confirmation)`
               : `Forcefully taskkill PID ${pid} immediately (no confirmation dialog)`
-            : isProtectedPid
-              ? 'Protected system or scanner server process'
-              : !hasActivePid
-                ? 'This service has no active process ID'
+            : !hasActivePid
+              ? 'This entry has no active process ID'
+              : isProtectedPid
+                ? 'Protected system or scanner server process'
                 : isTerminated
                   ? 'Process already terminated'
                   : 'Terminating process…'
@@ -293,4 +294,4 @@ export function ActionButtons({
       </button>
     </div>
   );
-}
+});

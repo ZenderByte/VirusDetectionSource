@@ -95,7 +95,10 @@ export function parseWindowsTasklistCsv(
   return processes;
 }
 
-export function extractExecutableFromPathName(rawPathName: string | null | undefined): string | null {
+export function extractExecutableFromPathName(
+  rawPathName: string | null | undefined,
+  systemRoot = 'C:\\Windows'
+): string | null {
   if (!rawPathName) return null;
   const trimmed = rawPathName.trim();
   if (!trimmed) return null;
@@ -119,10 +122,11 @@ export function extractExecutableFromPathName(rawPathName: string | null | undef
 
   candidate = candidate.trim();
   if (!candidate) return null;
+  const normalizedRoot = systemRoot.replace(/\\+$/, '');
   candidate = candidate.replace(/^\\\?\?\\/, '');
-  candidate = candidate.replace(/^\\SystemRoot\\/i, 'C:\\Windows\\');
-  candidate = candidate.replace(/^%SystemRoot%\\/i, 'C:\\Windows\\');
-  candidate = candidate.replace(/^system32\\/i, 'C:\\Windows\\System32\\');
+  candidate = candidate.replace(/^\\SystemRoot\\/i, `${normalizedRoot}\\`);
+  candidate = candidate.replace(/^%SystemRoot%\\/i, `${normalizedRoot}\\`);
+  candidate = candidate.replace(/^system32\\/i, `${normalizedRoot}\\System32\\`);
   return candidate;
 }
 

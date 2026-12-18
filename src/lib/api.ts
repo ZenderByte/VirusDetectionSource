@@ -14,6 +14,29 @@ const JSON_HEADERS: Record<string, string> = {
   'X-ZenderByte-Client': '1',
 };
 
+const QUICK_ACTION_TIMEOUT_MS = 15_000;
+const LAUNCH_TOOL_TIMEOUT_MS = 130_000;
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+}
+
+function createTimeoutSignal(ms: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  return undefined;
+}
+
 async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
   try {
     const data = (await res.json()) as { error?: string; message?: string };
@@ -32,60 +55,97 @@ export async function fetchSystemSnapshot(signal?: AbortSignal): Promise<SystemS
     signal,
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Could not load the active tasklist.'));
+    throw new ApiError(await parseErrorMessage(res, 'Could not load the active tasklist.'), res.status);
   }
   return (await res.json()) as SystemSnapshot;
 }
 
 export async function requestForceKill(pid: number): Promise<KillResult> {
-  const res = await fetch('/api/system/kill', {
-    method: 'POST',
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ pid }),
-  });
-  const data = (await res.json().catch(() => null)) as KillResult | null;
-  if (!data) {
-    return { ok: false, pid, message: 'Failed to communicate with the host server.' };
+  try {
+    const res = await fetch('/api/system/kill', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ pid }),
+      signal: createTimeoutSignal(QUICK_ACTION_TIMEOUT_MS),
+    });
+    const data = (await res.json().catch(() => null)) as KillResult | null;
+    if (!data) {
+      return { ok: false, pid, message: 'Failed to communicate with the host server.' };
+    }
+    return data;
+  } catch (err) {
+    return {
+      ok: false,
+      pid,
+      message: isTimeoutError(err)
+        ? 'Timed out waiting for the host server to terminate the process.'
+        : 'Network error while contacting the host server.',
+    };
   }
-  return data;
 }
 
 export async function requestOpenPath(targetPath: string): Promise<OpenPathResult> {
-  const res = await fetch('/api/system/open-path', {
-    method: 'POST',
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ path: targetPath }),
-  });
-  const data = (await res.json().catch(() => null)) as OpenPathResult | null;
-  if (!data) {
+  try {
+    const res = await fetch('/api/system/open-path', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ path: targetPath }),
+      signal: createTimeoutSignal(QUICK_ACTION_TIMEOUT_MS),
+    });
+    const data = (await res.json().catch(() => null)) as OpenPathResult | null;
+    if (!data) {
+      return {
+        ok: false,
+        opened: false,
+        resolvedPath: targetPath,
+        directory: targetPath,
+        message: 'Failed to communicate with the host server.',
+      };
+    }
+    return data;
+  } catch (err) {
     return {
       ok: false,
       opened: false,
       resolvedPath: targetPath,
       directory: targetPath,
-      message: 'Failed to communicate with the host server.',
+      message: isTimeoutError(err)
+        ? 'Timed out waiting for the file manager to open.'
+        : 'Network error while contacting the host server.',
     };
   }
-  return data;
 }
 
 export async function requestLaunchTool(toolId: WindowsToolId): Promise<LaunchToolResult> {
-  const res = await fetch('/api/system/launch-tool', {
-    method: 'POST',
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ toolId }),
-  });
-  const data = (await res.json().catch(() => null)) as LaunchToolResult | null;
-  if (!data) {
+  try {
+    const res = await fetch('/api/system/launch-tool', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ toolId }),
+      signal: createTimeoutSignal(LAUNCH_TOOL_TIMEOUT_MS),
+    });
+    const data = (await res.json().catch(() => null)) as LaunchToolResult | null;
+    if (!data) {
+      return {
+        ok: false,
+        launched: false,
+        toolId,
+        command: '',
+        message: 'Failed to communicate with the host server.',
+      };
+    }
+    return data;
+  } catch (err) {
     return {
       ok: false,
       launched: false,
       toolId,
       command: '',
-      message: 'Failed to communicate with the host server.',
+      message: isTimeoutError(err)
+        ? 'Timed out waiting for the Windows tool or administrator prompt.'
+        : 'Network error while contacting the host server.',
     };
   }
-  return data;
 }
 
 export async function fetchInstalledOllamaModels(
@@ -99,7 +159,7 @@ export async function fetchInstalledOllamaModels(
     signal,
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Could not load models from Ollama.'));
+    throw new ApiError(await parseErrorMessage(res, 'Could not load models from Ollama.'), res.status);
   }
   return (await res.json()) as OllamaModelsResponse;
 }
@@ -115,15 +175,17 @@ export async function runOllamaBatch(
     signal,
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Ollama scan batch failed.'));
+    throw new ApiError(await parseErrorMessage(res, 'Ollama scan batch failed.'), res.status);
   }
   return (await res.json()) as OllamaScanBatchResponse;
 }
 
-export async function fetchLegalNotice(): Promise<{ notice: string; licenseName: string }> {
-  const res = await fetch('/api/legal', { method: 'GET' });
+export async function fetchLegalNotice(
+  signal?: AbortSignal
+): Promise<{ notice: string; licenseName: string }> {
+  const res = await fetch('/api/legal', { method: 'GET', signal });
   if (!res.ok) {
-    throw new Error('Could not load NOTICE file.');
+    throw new ApiError('Could not load NOTICE file.', res.status);
   }
   return (await res.json()) as { notice: string; licenseName: string };
 }
